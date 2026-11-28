@@ -1,9 +1,9 @@
 """Address and store name normalization module."""
 
 import re
-from typing import Tuple, List, Set, Optional
+from typing import Dict, List, Optional, Set, Tuple
 
-from config import PAD_3DIGIT_CODE_NETWORKS, ALPHA_CODE_NETWORKS
+from config import ALPHA_CODE_NETWORKS, PAD_3DIGIT_CODE_NETWORKS
 
 # Organizational legal forms and generic chain/payment noise words to remove from store names
 LEGAL_FORMS = {
@@ -45,7 +45,7 @@ REGION_ADJECTIVES = {
     'удмуртия', 'удмуртская', 'хакасия', 'хакасская',
     'чечня', 'чеченская', 'чувашия', 'чувашская', 'чуваш',
     'югра', 'чукотка',
-    'рб', 'рд', 'ри', 'рт', 'ур', 'чр', 'еао', 'нао', 'хмао', 'чао', 'янао',
+    'рб', 'рд', 'ри', 'рк', 'рт', 'ур', 'чр', 'еао', 'нао', 'хмао', 'чао', 'янао',
 }
 REGION_ADMIN_UNITS = {
     'область', 'области', 'обл', 'край', 'края',
@@ -71,8 +71,10 @@ ADDRESS_STOP_WORDS = REGION_WORDS | {
     'мкр', 'микрорайон', 'автодорога', 'а/д', 'территория', 'тер', 'км', 'километр',
     'дом', 'кв', 'пом', 'стр', 'корп', 'здание', 'зд', 'корпус', 'строение',
     'литера', 'лит', 'помещение', 'комн', 'оф', 'офис', 'эт', 'этаж',
-    'ссив', 'дискаунтер', 'гипермаркет', 'супермаркет', 'индекс'
+    'ссив', 'дискаунтер', 'гипермаркет', 'супермаркет', 'индекс',
 }
+
+EXPLICIT_STREET_STOP_WORDS = ADDRESS_STOP_WORDS - REGION_ADJECTIVES
 
 MAJOR_CITIES = {
     'москва', 'санкт-петербург', 'петербург', 'севастополь',
@@ -86,19 +88,24 @@ MAJOR_CITIES = {
     'улан-удэ', 'тверь', 'магнитогорск', 'иваново', 'брянск', 'белгород',
     'сургут', 'владимир', 'чита', 'архангельск', 'калуга', 'смоленск',
     'волжский', 'саранск', 'череповец', 'курган', 'подольск', 'вологда',
-    'орел', 'орёл'
+    'орел', 'орёл',
 }
 
-STREET_TYPES = r'(?:улица|ул|проспект|просп|пр-кт|пр-т|пр-д|проезд|пр|переулок|пер-к|пер|бульвар(?!\s+(?:ул|улица)\b)|бул|б-р|шоссе|ш|набережная(?!\s+(?:ул|улица|пер-к|пер|переулок|пр-кт|пр-т|проспект|просп)\b)|наб|площадь(?!\s+(?:ул|улица)\b)|пл|аллея(?!\s+(?:ул|улица)\b)|тракт|тупик|туп|автодорога|а/д)'
+STREET_TYPES = (
+    r'(?:улица|ул|проспект|просп|пр-кт|пр-т|пр-д|проезд|пр|переулок|пер-к|пер|'
+    r'бульвар(?!\s+(?:ул|улица)\b)|бул|б-р|шоссе|ш|'
+    r'набережная(?!\s+(?:ул|улица|пер-к|пер|переулок|пр-кт|пр-т|проспект|просп)\b)|наб|'
+    r'площадь(?!\s+(?:ул|улица)\b)|пл|аллея(?!\s+(?:ул|улица)\b)|тракт|тупик|туп|автодорога|а/д)'
+)
 
 _STREET_INITIALS = r'(?:[а-яa-z]{1,2}\.\s*){1,2}'
 
 STREET_PATTERNS = [
     rf'\b{STREET_TYPES}(?:\.\s*|\s+)((?:{_STREET_INITIALS})?[а-яa-z0-9\-_]+(?:\s+(?:{_STREET_INITIALS}|[а-яa-z0-9\-_]+)){{0,2}})',
-    rf'((?:{_STREET_INITIALS})?[а-яa-z0-9\-_]+(?:\s+(?:{_STREET_INITIALS}|[а-яa-z0-9\-_]+)){{0,2}})(?:[,\s]+|(?<=\.))\b{STREET_TYPES}(?:\.|\b)'
+    rf'((?:{_STREET_INITIALS})?[а-яa-z0-9\-_]+(?:\s+(?:{_STREET_INITIALS}|[а-яa-z0-9\-_]+)){{0,2}})(?:[,\s]+|(?<=\.))\b{STREET_TYPES}(?:\.|\b)',
 ]
 
-# Stop-words that can legitimately be standalone street names inside an explicit street pattern (e.g. 'Набережная ул', 'Российская ул')
+# Stop-words that can legitimately be standalone street names inside an explicit street pattern
 NAMED_STOPWORD_STREETS = {
     'набережная', 'российская', 'россия', 'микрорайон',
     'городская', 'городской', 'окружная', 'окружной',
@@ -119,13 +126,243 @@ _NUM_UNIT_CANON = {
 # Mapping Cyrillic lookalikes to Latin for store codes
 CYR_TO_LAT = str.maketrans('АВЕКМНОРСТУХ', 'ABEKMHOPCTYX')
 
+# ---------------------------------------------------------------------------
+# Pre-compiled regular expressions (avoids Python 512-slot re cache thrashing)
+# ---------------------------------------------------------------------------
+_WS_RE = re.compile(r'[\s\u00a0\u202f]+')
+_WORD_RE = re.compile(r'[а-яa-z0-9_]+')
+_ALNUM_WORD_RE = re.compile(r'[а-яa-z0-9]+')
+_CYR_WORD_RE = re.compile(r'[а-я]+')
+_HAS_LETTER_RE = re.compile(r'[а-яa-z]')
+
+_KM_RE1 = re.compile(
+    r'(?:^|[,\s(])(\d+)[- ]*(?:й|ой|ий|ый|ая)?\s*(?:\([^)]*\)\s*)?(?:км|километр)\b',
+    re.IGNORECASE,
+)
+_KM_RE2 = re.compile(r'\b(?:км|километр)\.?\s*(\d+)\b', re.IGNORECASE)
+_KM_MASK_RE = re.compile(
+    r'(?:^|[,\s(])\d+[- ]*(?:й|ой|ий|ый|ая)?\s*(?:\([^)]*\)\s*)?(?:км|километр)\b|\b(?:км|километр)\.?\s*\d+\b',
+    re.IGNORECASE,
+)
+
+# House extraction regexes
+_HOUSE_BN_RE = re.compile(r'\b(?:б\s*[/\\.]\s*н|без\s+номера|n\s*[/\\.]\s*a)\b')
+_POSTAL_RE = re.compile(r'\b\d{6}\b')
+# Russian 10/11-digit phone numbers (e.g. +7 964 006-75-95, 89640067595, 8-928-859-08-27, 0508713623)
+_PHONE_RE = re.compile(
+    r'(?<!\d)(?:(?:\+7|8|7)[\s\-\(\)]*)?9\d{2}[\s\-\)\(]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?!\d)'
+    r'|\bтел\.?\s*[:\-]?\s*[\+\d][\d\-\s\(\)]{6,15}\b'
+)
+_GLUED_ID_RE = re.compile(r'_\d{4,}\b')
+_DOUBLE_SLASH_RE = re.compile(r'/{2,}|\\{2,}')
+_TRAILING_GLN_RE = re.compile(r'\s*[/\\]\s*\d{5,}\b.*$')
+_QUOTED_LIT_RE = re.compile(r'(\d)\s*["\'«„“]([а-яa-z])["\'»“”]')
+_QUOTED_KORP_LIT_RE = re.compile(
+    r'(\b(?:к|корп|корпус|стр|строение|лит|литера)\.?)\s*["\'«„“]([а-яa-z])["\'»“”]'
+)
+_TRAILING_PAREN_RE = re.compile(r'[\s,]*\([а-яa-z0-9\s\.\-]+\)\s*$')
+# CSV/comma-separated litera right after house number: '74, а,' or '1, б,' (skipping 'к'/'с'/'д'/'п'/'г')
+_COMMA_LIT_RE = re.compile(r'(\d+)\s*,\s*(?!к\b|с\b|д\b|п\b|г\b)([а-яa-z])(?=\s*(?:,|$))')
+# Standard 1C/KLADR CSV export ending '<street>,<house>,,<apt>' (empty korpus + trailing apt number)
+_CSV_APT_TAIL_RE = re.compile(
+    rf'(\b(?:{STREET_TYPES}|мкр|кв-л|линия)\.?\s*,\s*\d+[а-яa-z]?(?:\s*[/\\]\s*\d{{1,4}})?)\s*,,\s*\d+\s*$'
+)
+_UNIT_SPLIT_RE = re.compile(
+    r'\b(?:кв(?!-л)(?![^,]*,\s*(?:дом|д|зд|здание)\.?\s*(?:№\s*)?\d)|'
+    r'квартира|пом|помещение|комн|оф|офис|эт|этаж|место|контейнер|бутик|павильон|секция)\b'
+)
+_LIT_GUARD = r'(?!й\b|(?:д|к|с|п)\.?\s*\d)([а-яa-z])(?![а-яa-z]|-[а-яa-z])'
+_HOUSE_M1_RE = re.compile(
+    r'(?:(?:дом|д|зд|здание)\.?\s*(?:№\s*)?)?'
+    rf'(\d+)\s*(?:[-\s]*{_LIT_GUARD})?(?:\s*[/\\-]\s*(\d{{1,4}}(?!\d)(?:[а-яa-z](?![а-яa-z]|-[а-яa-z]))?))?'
+    r'(?:[,\s/\\-]+|(?<=\d))'
+    r'(?:(?:к|корп|корпус|стр|строение|лит|литера)\.?\s*(\d+(?:[а-яa-z](?![а-яa-z]|-[а-яa-z]))?|[а-яa-z](?![а-яa-z]|-[а-яa-z]))|п\.?\s*(\d+(?:[а-яa-z](?![а-яa-z]|-[а-яa-z]))?))'
+)
+_HOUSE_M2_RE = re.compile(
+    r'\b(?:дом|д|зд|здание|вл|влд|владение|уч|участок|з/у)\.?\s*(?:№\s*)?'
+    rf'(\d+)\s*(?:[-\s]*{_LIT_GUARD})?(?:\s*[/\\-]\s*(\d{{1,4}}(?!\d)(?:[а-яa-z](?![а-яa-z]|-[а-яa-z]))?))?'
+)
+_HOUSE_M3_RE = re.compile(
+    rf'\b(?:корпус\s*строение|строение|корпус|корп|стр|к)\.?\s*(?:№\s*)?(\d+)\s*(?:[-\s]*{_LIT_GUARD})?'
+)
+_DATE_STRIP_RE = re.compile(
+    r'\b\d+[- ]*(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|года|лет(?:ия)?(?:\s+[а-яa-z]+)?)\b',
+    re.IGNORECASE,
+)
+_SHOP_TAIL_SPLIT_RE = re.compile(r'\b(?:ртт|магазин|склад)\b|\bмаг(?:\.|(?=\s|$|["«„,]))')
+_HOUSE_M4_RE = re.compile(
+    rf'[, ]+(\d+)\s*(?:[-\s]*{_LIT_GUARD})?(?:\s*[/\\-]\s*(\d{{1,4}}(?!\d)(?:[а-яa-z](?![а-яa-z]|-[а-яa-z]))?))?\s*$'
+)
+_HOUSE_M5_RE = re.compile(
+    r'\b(\d+(?:[а-яa-z](?![а-яa-z]|-[а-яa-z]))?(?:\s*[/\\]\s*\d{1,4}(?!\d)(?:[а-яa-z](?![а-яa-z]|-[а-яa-z]))?)?)\b'
+)
+_SLASH_SPACE_RE = re.compile(r'\s*[/\\]\s*')
+_LEAD_DIGITS_RE = re.compile(r'\d+')
+
+# Store code extraction regexes
+_SC_STRIP_NOISE_RE = re.compile(
+    r'\b\d+\s*%\s*(?:п\s*[/\\.]?\s*о)?\b'
+    r'|\b(?:дог|договор|св|инн|огрн|огрнип|кпп)\.?\s*(?:№\s*)?[\d/\-\.]+'
+    r'|\b(?:дом|д|зд|здание|вл|влд|уч|кв)\.?\s*№\s*\d+[а-яa-z]?(?:[/\\]\d+)?'
+    r'|\bрынок\s*№\s*\d+\b'
+    r'|(?<!\d)(?:(?:\+7|8|7)[\s\-\(\)]*)?9\d{2}[\s\-\)\(]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?!\d)',
+    re.IGNORECASE,
+)
+_SC_GENERIC_NO_RE = re.compile(
+    r'\b(?:гастроном|оптовик|универсам)\s*["\'«»]?\s*№\s*\d{1,2}\b',
+    re.IGNORECASE,
+)
+_SC_LEADING_ID_EXTRACT_RE = re.compile(
+    r'^\s*(\d{4,7})(?:\s*[.,_-]+\s*|\s+(?!мелочей\b|год|лет)(?=[а-яa-zА-ЯA-Z"«]))',
+    re.IGNORECASE,
+)
+_SC_NO_RE = re.compile(r'(?:[№#]|\bN\.?)\s*(\d+[а-яa-z0-9]*)', re.IGNORECASE)
+_SC_SLASH_CODE_RE = re.compile(r'(?<![0-9])/(\d{2,4})(?=\s+[а-яА-Яa-zA-Z]|\s*$)')
+_SC_PAREN_RE = re.compile(r'\(([0-9a-zA-Zа-яА-Я]+)\)')
+_SC_PREF_RE = re.compile(
+    r'\b(дискаунтер|гипермаркет|супермаркет|магазин|маг|тт|пятерочка|верный|атак(?:\s+ооо)?|чижик|даркстор|x5|х5|дикси|метро|metro|ашан|лента)(?:[_ \-]+|(?=\d))(?:дикси[_ \-]+)?([0-9a-zA-Zа-яА-Я]+)\b',
+    re.IGNORECASE,
+)
+_SC_PURE_RE = re.compile(r'^[0-9a-zA-Zа-яА-Я]{1,7}$')
+_SC_TRAIL_RE = re.compile(r'^([0-9a-zA-Zа-яА-Я]+)\s+(?:дикси|метро|metro|ашан|лента)\b', re.IGNORECASE)
+_SC_MIXED_RE = re.compile(r'(?:^|[^a-zA-Zа-яА-Я0-9])([a-zA-Zа-яА-Я0-9]{3,6})(?:$|[^a-zA-Zа-яА-Я0-9])')
+
+# Store name cleaning regexes
+_STRIP_LEAD_ACC_ID_RE = re.compile(
+    r'^\s*(?:\d{4,7}\s*[.,_-]+\s*|\d{5,7}\s+(?=[а-яa-z])|\d{4}\s+(?!мелочей\b|год|лет)(?=[а-яa-z]))'
+)
+_CLEAN_RF_RE = re.compile(r'^\s*рф\b[\s,.-]*(?=[а-яa-z0-9])')
+_CLEAN_DELIV_RE = re.compile(r'-?\s*адрес\s+доставки(?:_\d+)?')
+_CLEAN_PAREN_NOISE_RE = re.compile(
+    r'\(\s*(?:нет\s+договора|общий|бонус|зк|закрыт[оаы]?|нал|безнал|долг|упд)\s*\)'
+)
+_CLEAN_IP_FULL_RE = re.compile(
+    r'\bиндивидуальн(?:ый|ого)\s+предпринимател[ья]\b'
+    r'|\bфизическ(?:ое|ого)\s+лиц[оа]\s*[-–]?\s*предпринимател[ья]\b'
+)
+_CLEAN_OOO_FULL_RE = re.compile(r'\bобществ[оа]\s+с\s+ограничен{1,2}ой\s+ответст?венност[ьию]+\b')
+_CLEAN_TD_FULL_RE = re.compile(r'\bторгов(?:ый|ого)\s+дом[а]?\b')
+_CLEAN_PCT_PO_RE = re.compile(r'\b\d+\s*%\s*п\s*[/\\.]?\s*о\b')
+_CLEAN_PO_RE = re.compile(r'\bп\s*[/\\.]\s*о\b')
+_CLEAN_UPD_RASX_RE = re.compile(r'\b\d+\s*упд\s*\+\s*\d+\s*расх\b')
+_CLEAN_DAYS_RE = re.compile(r'\b\d+\s*(?:дн(?:ей|я)?|дн)\b(?:\s*\.\s*[а-я](?![а-я]))?')
+_CLEAN_PAY_NOISE_RE = re.compile(r'\b(?:нет\s+договора|чек\s+ккм|за\s+наличк[уа]|наличк[уа])\b')
+_CLEAN_DOC_NOISE_RE = re.compile(r'\b(?:эл\.?\s*накл\.?|(?:торг|т)[- ]?12)\b')
+_CLEAN_INN_RE = re.compile(r'\b(?:инн|огрнип|огрн|кпп|св)\.?\s*[:№]?\s*\d{9,15}\b')
+_CLEAN_TEL_RE = re.compile(r'\b(?:т|тел)\.?\s*[:\-]?\s*(?:\+7|8|7)?[\d\-]{7,12}\b')
+_CLEAN_QUOTES_RE = re.compile(r'["\'\(\)\[\]«»„“”№#_]')
+_CLEAN_INITIALS_RE = re.compile(r'\b[а-яa-z]\s*\.\s*(?:[а-яa-z]\s*\.?(?![а-яa-z]))?')
+_CLEAN_KM_RE = re.compile(r'\b\d+[- ]*(?:й|ой|ий|ый|ая)?\s*(?:км|километр)\b', re.IGNORECASE)
+
+# FIO extraction regexes
+_FIO_CORP_RE = re.compile(r'\b(?:ооо|зао|оао|пао)\b')
+_FIO_INDIV_RE = re.compile(r'\b(?:ип|индивидуальн(?:ый|ого)\s+предпринимател[ья]|флп|фл|спд)\b')
+_FIO_DAYS_RE = re.compile(r'\b\d+\s*(?:дн(?:ей|я)?|дн)\b')
+
+# Market stall / unit extraction regexes (e.g. '3 ряд 38 склад', 'склад №33', 'конт. 13-16', 'место 86')
+_MARKET_UNIT_GROUPS = {
+    'склад': 'склад',
+    'ряд': 'ряд',
+    'контейнер': 'контейнер', 'конт': 'контейнер',
+    'павильон': 'павильон', 'пав': 'павильон',
+    'место': 'место',
+    'бутик': 'бутик',
+    'роллет': 'роллет',
+    'секция': 'секция', 'сек': 'секция',
+    'блок': 'блок',
+}
+_MU_WORDS = '|'.join(sorted(_MARKET_UNIT_GROUPS.keys(), key=len, reverse=True))
+_MARKET_UNIT_RE = re.compile(
+    rf'\b({_MU_WORDS})\.?\s*(?:№\s*)?(\d{{1,4}}(?:\s*[-,]\s*\d{{1,4}})*)\b(?!\s+(?:{_MU_WORDS})\b(?!\.?\s*(?:№\s*)?\d))'
+    rf'|\b(\d{{1,4}})(?:-?(?:й|ый|ий|ой))?\s+({_MU_WORDS})\b(?!\.?\s*(?:№\s*\d|\d+\b(?!\s+(?:{_MU_WORDS})\b)))'
+)
+_NUM_RANGE_RE = re.compile(r'(\d+)\s*-\s*(\d+)')
+
+# Address details regexes
+_GO_PREFIX_RE = re.compile(r'\bг\.?\s*о\.?(?=$|[^а-яa-z])')
+_PAREN_ADMIN_RE = re.compile(
+    r'\(\s*[^)]*\b(?:с/п|с/с|с/о|г/п|с/пос|сельсовет|поселение|р-н|р-он|район)\b[^)]*\)'
+)
+_PARENS_ANY_RE = re.compile(r'\([^)]*\)')
+_ANNIV_RE = re.compile(r'\b(\d+)[- ]*лет(?:ия)?\b')
+
+# Single combined pre-compiled alternation for all 65 MAJOR_CITIES (replaces 65 per-row scans!)
+_MAJOR_CITIES_ALT = '|'.join(re.escape(mc) for mc in sorted(MAJOR_CITIES, key=len, reverse=True))
+_MAJOR_CITIES_RE = re.compile(rf'(?:^|[^а-яa-z])(?:г\.?\s*)?({_MAJOR_CITIES_ALT})(?=$|[^а-яa-z])')
+_MAJOR_CITY_PRE_RE = re.compile(
+    rf'\b(?:{STREET_TYPES}|р-н|р\.?\s*н|район|района|м\.?\s*р-н|обл|область|области|край|края|респ|республика|республики|с/п|с/с|с/о|г/п)\.?\s*$'
+)
+_MAJOR_CITY_G_RE = re.compile(r'\bг\.?\s*$')
+_MAJOR_CITY_SUF_RE = re.compile(
+    r'^\s+(?:р-н|район|района)\b\s*(?:,|$)|^\s+(?:обл|область|области|край|края|респ|республика|республики|с/п|с/с|с/о|г/п)\b'
+)
+
+_SETTLEMENT_PATS = [
+    re.compile(r'\b(?:город|поселок|пос|село|деревня|станица|хутор|пгт|рп|гп|сп)(?:\.\s*|\s+)([а-яa-z0-9\-]+)'),
+    re.compile(r'(?<![/\\])\b(?:г|п|с|д|х|ст)\.(?![/\\])[\s]*([а-яa-z0-9\-]+)'),
+    re.compile(r'(?<![/\\])\b(?:г|п|с|д|х|ст)\s+([а-яa-z0-9\-]+)'),
+    re.compile(r'\b([а-яa-z0-9\-]+)\s+(?:г|п|с|д|пгт|рп|гп|сп)\b(?![/\\]|\.\s*[а-яa-z]|\.?[\s]*(?:№\s*)?\d)'),
+]
+_SETTLEMENT_POSTFIX_BEFORE_RE = re.compile(
+    rf'\b(?:{STREET_TYPES}|р-н|р-он|район|района|обл|область|области|край|края|респ|республика|республики|округ|округа)\.?\s*$'
+)
+_SETTLEMENT_BEFORE_RE = re.compile(rf'(?:\b(?:{STREET_TYPES}|им|имени)\.?\s*|\b[а-яa-z]\.\s*)$')
+_SETTLEMENT_AFTER_RE = re.compile(
+    rf'^\s+(?:[а-яa-z]\.\s*)*{STREET_TYPES}(?:\.?\s*(?:,|$|\b(?:дом|д|зд|здание|стр|корп|к)\b)|\s+\d+[а-яa-z]?(?:[/\\]\d+)?(?:\s*(?:,|$|\b(?:к|корп|корпус|стр|строение|лит|литера|кв|пом|оф|маг|м-н|тц|трц|тк)\b)))'
+)
+_ADMIN_REGION_PATS = [
+    re.compile(r'\b([а-яa-z0-9\-]+)\s+(?:обл|область|области|край|края|респ|республика|республики|р-н|район|района|округ|округа|ао|с/п|с/с|с/о|г/п)\b'),
+    re.compile(r'\b(?:обл|область|области|край|края|респ|республика|республики|р-н|район|района|округ|округа|ао|с/п|с/с|с/о|г/п)\.?\s*([а-яa-z0-9\-]+)'),
+]
+_PART_SKIP_RE = re.compile(rf'\b(?:{STREET_TYPES}|дом|д|зд|здание|стр|корп|кв|рынок)\b')
+
+_STREET_PATTERNS_RE = [re.compile(p) for p in STREET_PATTERNS]
+_STREET_CAND_SPLIT_RE = re.compile(
+    r'(?<=[а-яa-z])\s+\d+(?!-[а-яa-z])\b|\s+\b(?:дом|д|зд|стр|корп|к|пом|оф|кв|ртт|маг|магазин|гастроном|универсам|супермаркет|гипермаркет|аптека|рынок|кафе|павильон|место|бутик|контейнер|тц|трц|тк)\b'
+)
+_STREET_CAND_TRIM_RE = re.compile(r'^\d+(?![\d_])\s*|(?:\s+|^)\d+$')
+_FB_TAIL_RE = re.compile(
+    r'\b(?:дом|здание|ртт|магазин|гастроном|универсам|супермаркет|гипермаркет|аптека|павильон|контейнер|бутик|тц|трц|тк)\b'
+    r'|\bс/м\b'
+    r'|\b(?:д|зд)\.?\s*(?:№\s*)?\d+[а-яa-z]?\b'
+    r'|\bмаг(?:\.|(?=\s|$|["«„,]))'
+    r'|\b\d+[а-яa-z]?(?:[/\\]\d+)?\s+(?:ртт|маг|магазин|гастроном|универсам|супермаркет|аптека|тц|трц|тк|павильон)\b'
+)
+
+# Numbered / lettered street helper regexes
+_NUM_ST_RE1 = re.compile(
+    r'(?:^|[^а-яa-z0-9])(\d+)(?:-?(?:й|я|ый|ая|ой|ий|е|ое))?\s*'
+    r'(?:в\.?\s*о\.?\s*)?(линия|квартал|кв-л|квл|мкр-н|мкр|микрорайон)\b'
+)
+_NUM_ST_RE2 = re.compile(
+    r'\b(линия|квартал|кв-л|квл|мкр-н|мкр|микрорайон)\.?\s*(?:№\s*)?(\d+)(?:-?(?:й|я|ый|ая|ой|ий|е|ое))?(?=$|[^а-яa-z0-9])'
+)
+_NUM_ST_RE3 = re.compile(
+    r'(?:^|[^а-яa-z0-9])(\d+)(?:-?(?:й|я|ый|ая|ой|ий)\s*(переулок|пер|проезд|пр-д|улица|ул)\b|\s+(переулок|пер|проезд|пр-д)\s+(?:ул|улица)\b)'
+)
+_NUM_ST_RE4 = re.compile(
+    r'\b(переулок|пер|проезд|пр-д|улица|ул)\.?\s*(\d+)-?(?:й|я|ый|ая|ой|ий)\b'
+)
+_NUM_ST_RE5 = re.compile(
+    r'(?:^|[,\s])([а-яa-z])\s+(квартал|кв-л|мкр-н|мкр|микрорайон)'
+    r'(?:\.?\s*(?:,|$|\b(?:дом|д|зд|стр|корп|к|тер|территория)\b|\d))'
+)
+_NUM_ST_RE6 = re.compile(
+    r'\b(квартал|кв-л|мкр-н|мкр|микрорайон)\.?\s+([а-яa-z])(?=$|[\s,])(?!\s*\d)'
+)
+
+_DM_MINI_RE = re.compile(r'^ДМ\s+МИНИ\b')
+_DM_RE = re.compile(r'^ДМ\b')
+_DM_ZOO_RE = re.compile(r'^ЗОО\b')
+_DM_RC_RE = re.compile(r'^РЦ\b')
+
 
 def normalize_text(text: str) -> str:
     """Basic text normalization: lowercase, 'ё'->'е', uniform whitespace."""
     if not text:
         return ""
     t = str(text).lower().replace("ё", "е")
-    t = re.sub(r'[\s\u00a0\u202f]+', ' ', t)
+    t = _WS_RE.sub(' ', t)
     return t.strip()
 
 
@@ -142,15 +379,10 @@ def extract_km(text: str) -> str:
     if not text:
         return ""
     t = normalize_text(text)
-    # 1. '7-й км', '7 км', '24й км', '18-й километр' (supports parenthetical insertions like '7-й (...) км')
-    m1 = re.search(
-        r'(?:^|[,\s(])(\d+)[- ]*(?:й|ой|ий|ый|ая)?\s*(?:\([^)]*\)\s*)?(?:км|километр)\b',
-        t, re.IGNORECASE
-    )
+    m1 = _KM_RE1.search(t)
     if m1:
         return m1.group(1)
-    # 2. 'км 7', 'километр 12'
-    m2 = re.search(r'\b(?:км|километр)\.?\s*(\d+)\b', t, re.IGNORECASE)
+    m2 = _KM_RE2.search(t)
     if m2:
         return m2.group(1)
     return ""
@@ -162,8 +394,6 @@ def stem_street_token(token: str) -> str:
     e.g. 'пятницкое' / 'пятницкого' -> 'пятницк'
          'таллинское' / 'таллинского' -> 'таллин'
          'московское' / 'московского' -> 'москов'
-         'осташковское' / 'осташковского' -> 'осташков'
-         'октябрьская' / 'октябрьской' -> 'октябрь'
     """
     if not token:
         return ""
@@ -172,7 +402,7 @@ def stem_street_token(token: str) -> str:
         'ского', 'ской', 'ском', 'ское', 'ская', 'ский', 'скому', 'скую', 'ские', 'ских',
         'ного', 'ной', 'ном', 'ное', 'ная', 'ный', 'ному', 'ную', 'ные', 'ных',
         'ового', 'овой', 'овом', 'овое', 'овая', 'овый', 'овому', 'овую', 'овые', 'овых',
-        'ого', 'ому', 'ым', 'им', 'ом', 'ем', 'ой', 'ей', 'ая', 'яя', 'ое', 'ее', 'ый', 'ий', 'ые', 'ие', 'ую', 'юю'
+        'ого', 'ому', 'ым', 'им', 'ом', 'ем', 'ой', 'ей', 'ая', 'яя', 'ое', 'ее', 'ый', 'ий', 'ые', 'ие', 'ую', 'юю',
     ):
         if t.endswith(suffix) and len(t) - len(suffix) >= 3:
             return t[:-len(suffix)]
@@ -195,45 +425,46 @@ def extract_house_components(addr: str) -> Tuple[str, str]:
         return "б/н", "б/н"
 
     # Explicit marker: б/н, б\н, б.н., без номера, n/a, n\a
-    if re.search(r'\b(?:б\s*[/\\.]\s*н|без\s+номера|n\s*[/\\.]\s*a)\b', t):
+    if _HOUSE_BN_RE.search(t):
         return "б/н", "б/н"
 
+    # Strip phone numbers before house extraction so phone digits are never parsed as house numbers
+    t = _PHONE_RE.sub(' ', t)
+
+    # Strip glued trailing accounting IDs (e.g. 'д. 15_41931' -> 'д. 15', 'д. 92/9_31827' -> 'д. 92/9')
+    t = _GLUED_ID_RE.sub(' ', t)
+
+    # Normalize repeated slashes ('д.7//6' -> 'д.7/6')
+    t = _DOUBLE_SLASH_RE.sub('/', t)
+
     # Remove 6-digit postal code
-    t = re.sub(r'\b\d{6}\b', '', t)
+    t = _POSTAL_RE.sub('', t)
 
     # Strip trailing 5+ digit internal accounting/GLN codes after slash (e.g. 'д. 18 / 390645030')
-    t = re.sub(r'\s*[/\\]\s*\d{5,}\b.*$', '', t).strip()
+    t = _TRAILING_GLN_RE.sub('', t).strip()
 
-    # Unwrap single-letter house literas enclosed in quotes (e.g. '2"А"' -> '2а', '93 «А» база' -> '93а база', 'лит. "А"' -> 'лит. а')
-    t = re.sub(r'(\d)\s*["\'«„“]([а-яa-z])["\'»“”]', r'\1\2', t)
-    t = re.sub(
-        r'(\b(?:к|корп|корпус|стр|строение|лит|литера)\.?)\s*["\'«„“]([а-яa-z])["\'»“”]',
-        r'\1 \2',
-        t,
-    )
+    # Unwrap single-letter house literas enclosed in quotes (e.g. '2"А"' -> '2а', '93 «А» база' -> '93а база')
+    t = _QUOTED_LIT_RE.sub(r'\1\2', t)
+    t = _QUOTED_KORP_LIT_RE.sub(r'\1 \2', t)
 
     # Strip trailing annotations in parentheses like "(А)", "(К)", "(пом. 3)"
-    t = re.sub(r'[\s,]*\([а-яa-z0-9\s\.\-]+\)\s*$', '', t).strip()
+    t = _TRAILING_PAREN_RE.sub('', t).strip()
+
+    # Unwrap comma-separated single-letter house literas ('ул. Чапаева, 74, а,' -> 'ул. Чапаева, 74а,', 'Пугачева ул, 1, б,' -> '1б,')
+    t = _COMMA_LIT_RE.sub(r'\1\2', t)
+
+    # Strip trailing apartment column in 1C/KLADR CSV exports ('Лесная ул,4,,52' -> 'Лесная ул,4')
+    t = _CSV_APT_TAIL_RE.sub(r'\1', t)
 
     # Mask km phrases (e.g. "7-й км", "24 км", "км 18") so kilometer numbers are not mistaken for house numbers
-    pat_km = r'(?:^|[,\s(])\d+[- ]*(?:й|ой|ий|ый|ая)?\s*(?:\([^)]*\)\s*)?(?:км|километр)\b|\b(?:км|километр)\.?\s*\d+\b'
-    t = re.sub(pat_km, ' ', t, flags=re.IGNORECASE)
+    t = _KM_MASK_RE.sub(' ', t)
 
     # Cut off interior unit info (apartment, office, room, market stall/booth)
     # Skip 'кв-л' and 'кв. <quarter>, д. <num>' so quarter prefixes before a house number are not cut off
-    t = re.split(
-        r'\b(?:кв(?!-л)(?![^,]*,\s*(?:дом|д|зд|здание)\.?\s*(?:№\s*)?\d)|квартира|пом|помещение|комн|оф|офис|эт|этаж|место|контейнер|бутик|павильон|секция)\b',
-        t
-    )[0].strip()
+    t = _UNIT_SPLIT_RE.split(t)[0].strip()
 
-    # 1. House with korpus/building/stroenie: e.g. "15, к 3", "д.15,к.3", "15 стр 3", "дом 2 стр Б", "д. 15 корп 2"
-    m1 = re.search(
-        r'(?:(?:дом|д|зд|здание)\.?\s*(?:№\s*)?)?'
-        r'(\d+)\s*(?:[-\s]*(?!й\b)([а-яa-z])(?![а-яa-z]|-[а-яa-z]))?(?:\s*[/\\-]\s*(\d{1,4}(?!\d)(?:[а-яa-z](?![а-яa-z]|-[а-яa-z]))?))?'
-        r'(?:[,\s/\\-]+|(?<=\d))'
-        r'(?:(?:к|корп|корпус|стр|строение|лит|литера)\.?\s*(\d+(?:[а-яa-z](?![а-яa-z]|-[а-яa-z]))?|[а-яa-z](?![а-яa-z]|-[а-яa-z]))|п\.?\s*(\d+(?:[а-яa-z](?![а-яa-z]|-[а-яa-z]))?))',
-        t
-    )
+    # 1. House with korpus/building/stroenie: e.g. "15, к 3", "д.15,к.3", "15 стр 3", "дом 2 стр Б"
+    m1 = _HOUSE_M1_RE.search(t)
     if m1:
         base_num = m1.group(1)
         lit = m1.group(2) or ''
@@ -246,12 +477,8 @@ def extract_house_components(addr: str) -> Tuple[str, str]:
             full += 'к' + korp
         return base_num, full
 
-    # 2. Explicit marker: дом, д., зд., здание, вл, влд, владение, уч, участок
-    m2 = re.search(
-        r'\b(?:дом|д|зд|здание|вл|влд|владение|уч|участок)\.?\s*(?:№\s*)?'
-        r'(\d+)\s*(?:[-\s]*(?!й\b)([а-яa-z])(?![а-яa-z]|-[а-яa-z]))?(?:\s*[/\\-]\s*(\d{1,4}(?!\d)(?:[а-яa-z](?![а-яa-z]|-[а-яa-z]))?))?',
-        t
-    )
+    # 2. Explicit marker: дом, д., зд., здание, вл, влд, владение, уч, участок, з/у
+    m2 = _HOUSE_M2_RE.search(t)
     if m2:
         base_num = m2.group(1)
         lit = m2.group(2) or ''
@@ -262,26 +489,24 @@ def extract_house_components(addr: str) -> Tuple[str, str]:
         return base_num, full
 
     # 3. корпус / строение directly followed by number (standalone, e.g. "стр 15", "к514")
-    m3 = re.search(
-        r'\b(?:корпус\s*строение|строение|корпус|корп|стр|к)\.?\s*(?:№\s*)?(\d+)\s*(?:[-\s]*(?!й\b)([а-яa-z])(?![а-яa-z]|-[а-яa-z]))?',
-        t
-    )
+    m3 = _HOUSE_M3_RE.search(t)
     if m3:
         base_num = m3.group(1)
         lit = m3.group(2) or ''
         return base_num, base_num + lit
 
-    # Strip date/anniversary numbers (e.g. "8 марта", "9 мая", "1905 года", "30-летия Победы") so they are not treated as house numbers
-    pat_date = r'\b\d+[- ]*(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|года|лет(?:ия)?(?:\s+[а-яa-z]+)?)\b'
-    t_no_date = re.sub(pat_date, '', t, flags=re.IGNORECASE)
+    # Strip date/anniversary numbers (e.g. "8 марта", "9 мая", "1905 года", "30-летия Победы")
+    t_no_date = _DATE_STRIP_RE.sub('', t)
+
+    # Cut off trailing shop/RTT descriptions when a house digit already precedes them
+    # (e.g. 'ул. Украинская 36 РТТ маг. "10"' -> 'ул. Украинская 36', 'Просп. Победы 102 РТТ "Аверс №6"' -> '... 102')
+    shop_parts = _SHOP_TAIL_SPLIT_RE.split(t_no_date, maxsplit=1)
+    if len(shop_parts) > 1 and _LEAD_DIGITS_RE.search(shop_parts[0]):
+        t_no_date = shop_parts[0]
 
     # 4. Number at end of address string or after comma: e.g. "Татищева бульвар, 6а" or "ул 21"
-    # Strip trailing punctuation before checking end of string
     t_no_date = t_no_date.rstrip(' ,.;')
-    m4 = re.search(
-        r'[, ]+(\d+)\s*(?:[-\s]*(?!й\b)([а-яa-z])(?![а-яa-z]|-[а-яa-z]))?(?:\s*[/\\-]\s*(\d{1,4}(?!\d)(?:[а-яa-z](?![а-яa-z]|-[а-яa-z]))?))?\s*$',
-        t_no_date
-    )
+    m4 = _HOUSE_M4_RE.search(t_no_date)
     if m4:
         base_num = m4.group(1)
         lit = m4.group(2) or ''
@@ -292,13 +517,10 @@ def extract_house_components(addr: str) -> Tuple[str, str]:
         return base_num, full
 
     # 5. Standalone number (with optional slash fraction like 399/1) that is not postal code
-    nums = re.findall(
-        r'\b(\d+(?:[а-яa-z](?![а-яa-z]|-[а-яa-z]))?(?:\s*[/\\]\s*\d{1,4}(?!\d)(?:[а-яa-z](?![а-яa-z]|-[а-яa-z]))?)?)\b',
-        t_no_date
-    )
+    nums = _HOUSE_M5_RE.findall(t_no_date)
     if nums:
-        val = re.sub(r'\s*[/\\]\s*', '/', nums[-1])
-        base = re.match(r'\d+', val).group(0)
+        val = _SLASH_SPACE_RE.sub('/', nums[-1])
+        base = _LEAD_DIGITS_RE.match(val).group(0)
         return base, val
 
     # If no number at all is specified in address: "б/н"
@@ -324,27 +546,50 @@ def _format_store_code(raw_code: str, distributor: str = "") -> str:
     return code
 
 
+def extract_leading_accounting_id(name: str) -> str:
+    """Extracts a leading 4-7 digit distributor accounting ID (e.g. '31305.маг. Домик' -> '31305')."""
+    if not name:
+        return ""
+    m = _SC_LEADING_ID_EXTRACT_RE.match(str(name))
+    return m.group(1) if m else ""
+
+
 def extract_store_code(
     name: str,
     distributor: str = "",
     allow_alpha_code: Optional[bool] = None,
+    strict_regular: bool = False,
 ) -> str:
     """
     Extracts store code / number from a store name.
     Purely alphabetical codes (without digits) are restricted to ALPHA_CODE_NETWORKS.
+    When strict_regular=True (non-national distributors), skips leading accounting IDs,
+    generic 'Гастроном №1'/'Оптовик №1', and bare house numbers in text.
     """
     if not name:
         return ""
     t = str(name).strip().replace("ё", "е").replace("Ё", "Е")
     allow_alpha = (distributor in ALPHA_CODE_NETWORKS) if allow_alpha_code is None else allow_alpha_code
 
+    # Always strip non-code numeric patterns: '100% п/о', 'дог№7', 'дом № 52', 'рынок №2', phones, INN/OGRN
+    t_clean = _SC_STRIP_NOISE_RE.sub(' ', t).strip()
+    if strict_regular:
+        t_clean = _SC_GENERIC_NO_RE.sub(' ', t_clean)
+        t_clean = _SC_LEADING_ID_EXTRACT_RE.sub(' ', t_clean).strip()
+
     # 1. Number marker: № 604, №604, N 604, #604
-    m_no = re.search(r'(?:[№#]|\bN\.?)\s*(\d+[а-яa-z0-9]*)', t, re.IGNORECASE)
+    m_no = _SC_NO_RE.search(t_clean)
     if m_no:
         return _format_store_code(m_no.group(1), distributor)
 
+    # 1b. Regular distributor slash store codes: e.g. 'ИП Губанов Р.Ю./128 Новокуйбышевск 3' -> '128'
+    if strict_regular:
+        m_sl = _SC_SLASH_CODE_RE.search(t_clean)
+        if m_sl:
+            return _format_store_code(m_sl.group(1), distributor)
+
     # 2. Parentheses code: e.g. '(001) MYTISHI', 'Ашан (036) KUNCEVO', '(023) ADYGEYA', '(719) REUTOV'
-    m_paren = re.search(r'\(([0-9a-zA-Zа-яА-Я]+)\)', t)
+    m_paren = _SC_PAREN_RE.search(t_clean)
     if m_paren:
         raw_code = m_paren.group(1)
         if any(c.isdigit() for c in raw_code) or (
@@ -354,10 +599,7 @@ def extract_store_code(
 
     # 3. Known chain prefixes followed by explicit separator or digits:
     # e.g. 'Дикси ДИКСИ-78510', 'ДИКСИ-47122', 'МЕТРО 52', 'Ашан 25', 'Лента 8', 'Лента611'
-    m_pref = re.search(
-        r'\b(дискаунтер|гипермаркет|супермаркет|магазин|маг|тт|пятерочка|верный|атак(?:\s+ооо)?|чижик|даркстор|x5|х5|дикси|метро|metro|ашан|лента)(?:[_ \-]+|(?=\d))(?:дикси[_ \-]+)?([0-9a-zA-Zа-яА-Я]+)\b',
-        t, re.IGNORECASE
-    )
+    m_pref = _SC_PREF_RE.search(t_clean)
     if m_pref:
         prefix, raw_code = m_pref.group(1).lower(), m_pref.group(2)
         if raw_code.lower() not in {'ооо', 'рц', 'ао', 'зао'}:
@@ -370,41 +612,39 @@ def extract_store_code(
                 return _format_store_code(raw_code, distributor)
 
     # 4. Pure code: 1 to 7 alphanumeric characters (e.g. '1', '36', '5268', '548', '363H', 'HA3A', '204', 'ЯРС')
-    if re.match(r'^[0-9a-zA-Zа-яА-Я]{1,7}$', t):
-        if any(c.isdigit() for c in t) or (allow_alpha and t.lower() not in NON_ALPHA_CODE_NOISE):
-            return _format_store_code(t, distributor)
+    if _SC_PURE_RE.match(t_clean):
+        if any(c.isdigit() for c in t_clean) or (allow_alpha and t_clean.lower() not in NON_ALPHA_CODE_NOISE):
+            return _format_store_code(t_clean, distributor)
 
     # 5. Digits/code followed by chain name: e.g. '77531 Дикси'
-    m_trail = re.search(r'^([0-9a-zA-Zа-яА-Я]+)\s+(?:дикси|метро|metro|ашан|лента)\b', t, re.IGNORECASE)
+    m_trail = _SC_TRAIL_RE.search(t_clean)
     if m_trail:
         raw_code = m_trail.group(1)
         if any(c.isdigit() for c in raw_code) or (allow_alpha and raw_code.lower() not in NON_ALPHA_CODE_NOISE):
             return _format_store_code(raw_code, distributor)
 
-    # 6. Alphanumeric store codes in mixed text: e.g. H085, 304S, 31Y6, E231
-    m_code = re.search(r'(?:^|[^a-zA-Zа-яА-Я0-9])([a-zA-Zа-яА-Я0-9]{3,6})(?:$|[^a-zA-Zа-яА-Я0-9])', t)
-    if m_code:
-        raw_code = m_code.group(1)
-        if any(c.isdigit() for c in raw_code):
-            return _format_store_code(raw_code, distributor)
+    # 6. Alphanumeric store codes in mixed text (e.g. H085, 304S, 31Y6, E231)
+    # Disabled for regular distributors so house numbers ('д. 116', 'Гагарина 114', 'Винника 35Д') are never mistaken for codes
+    if not strict_regular:
+        m_code = _SC_MIXED_RE.search(t_clean)
+        if m_code:
+            raw_code = m_code.group(1)
+            if any(c.isdigit() for c in raw_code):
+                return _format_store_code(raw_code, distributor)
 
     return ""
 
 
 def _strip_leading_accounting_id(text: str) -> str:
     """Removes leading distributor numeric accounting IDs (e.g. '3907.', '124395 '), keeping '1000 Мелочей'."""
-    stripped = re.sub(
-        r'^\s*(?:\d{4,7}\s*[.,_-]+\s*|\d{5,7}\s+(?=[а-яa-z])|\d{4}\s+(?!мелочей\b|год|лет)(?=[а-яa-z]))',
-        ' ',
-        text,
-    )
-    return stripped if re.search(r'[а-яa-z]', stripped) else text
+    stripped = _STRIP_LEAD_ACC_ID_RE.sub(' ', text)
+    return stripped if _HAS_LETTER_RE.search(stripped) else text
 
 
 def clean_store_name(name: str, strip_leading_id: bool = False) -> str:
     """
-    Cleans a store name by removing legal forms (ООО, ИП, ФЛП, Индивидуальный предприниматель),
-    payment/accounting noise tails, punctuation, initials, and km markers.
+    Cleans a store name by removing legal forms (ООО, ИП, ФЛП, Индивидуальный предприниматель, Торговый дом),
+    payment/accounting noise tails, INN/OGRN, punctuation, initials, and km markers.
     """
     if not name:
         return ""
@@ -412,25 +652,28 @@ def clean_store_name(name: str, strip_leading_id: bool = False) -> str:
     if strip_leading_id:
         t = _strip_leading_accounting_id(t)
     # Remove leading country prefix 'РФ ...'
-    t = re.sub(r'^\s*рф\b[\s,.-]*(?=[а-яa-z0-9])', ' ', t)
+    t = _CLEAN_RF_RE.sub(' ', t)
     # Remove delivery/status annotations
-    t = re.sub(r'-?\s*адрес\s+доставки(?:_\d+)?', ' ', t)
-    t = re.sub(r'\(\s*(?:нет\s+договора|общий|бонус|зк|закрыт[оаы]?|нал|безнал|долг|упд)\s*\)', ' ', t)
-    t = re.sub(r'\bиндивидуальн(?:ый|ого)\s+предпринимател[ья]\b', ' ', t)
-    t = re.sub(r'\b\d+\s*%\s*п\s*[/\\.]?\s*о\b', ' ', t)
-    t = re.sub(r'\bп\s*[/\\.]\s*о\b', ' ', t)
-    t = re.sub(r'\b\d+\s*упд\s*\+\s*\d+\s*расх\b', ' ', t)
-    t = re.sub(r'\b\d+\s*(?:дн(?:ей|я)?|дн)\b(?:\s*\.\s*[а-я](?![а-я]))?', ' ', t)
-    t = re.sub(r'\b(?:нет\s+договора|чек\s+ккм|за\s+наличк[уа]|наличк[уа])\b', ' ', t)
-    t = re.sub(r'\b(?:эл\.?\s*накл\.?|(?:торг|т)[- ]?12)\b', ' ', t)
-    t = re.sub(r'\b(?:т|тел)\.?\s*[:\-]?\s*(?:\+7|8|7)?[\d\-]{7,12}\b', ' ', t)
+    t = _CLEAN_DELIV_RE.sub(' ', t)
+    t = _CLEAN_PAREN_NOISE_RE.sub(' ', t)
+    t = _CLEAN_IP_FULL_RE.sub(' ', t)
+    t = _CLEAN_OOO_FULL_RE.sub(' ', t)
+    t = _CLEAN_TD_FULL_RE.sub(' ', t)
+    t = _CLEAN_PCT_PO_RE.sub(' ', t)
+    t = _CLEAN_PO_RE.sub(' ', t)
+    t = _CLEAN_UPD_RASX_RE.sub(' ', t)
+    t = _CLEAN_DAYS_RE.sub(' ', t)
+    t = _CLEAN_PAY_NOISE_RE.sub(' ', t)
+    t = _CLEAN_DOC_NOISE_RE.sub(' ', t)
+    t = _CLEAN_INN_RE.sub(' ', t)
+    t = _CLEAN_TEL_RE.sub(' ', t)
     # Remove quotes, brackets, store symbols
-    t = re.sub(r'["\'\(\)\[\]«»„“”№#_]', ' ', t)
-    # Remove person initials like "в.в.", "е.а.", "а.в" without chopping the first letter of following words (e.g. "г. Калининград")
-    t = re.sub(r'\b[а-яa-z]\s*\.\s*(?:[а-яa-z]\s*\.?(?![а-яa-z]))?', ' ', t)
-    # Remove km phrases (e.g. "7 км", "7-й км") so "ГМ Москва Пятницкое 7 км" -> "гм москва пятницкое"
-    t = re.sub(r'\b\d+[- ]*(?:й|ой|ий|ый|ая)?\s*(?:км|километр)\b', ' ', t, flags=re.IGNORECASE)
-    words = re.findall(r'[а-яa-z0-9]+', t)
+    t = _CLEAN_QUOTES_RE.sub(' ', t)
+    # Remove person initials like "в.в.", "е.а.", "а.в" without chopping the first letter of following words
+    t = _CLEAN_INITIALS_RE.sub(' ', t)
+    # Remove km phrases (e.g. "7 км", "7-й км")
+    t = _CLEAN_KM_RE.sub(' ', t)
+    words = _ALNUM_WORD_RE.findall(t)
     cleaned = [w for w in words if w not in LEGAL_FORMS]
     # Remove format word 'розница' only if other meaningful tokens remain
     if any(w != 'розница' for w in cleaned):
@@ -472,36 +715,86 @@ def normalize_patronymic(patronymic: str) -> str:
     return p
 
 
-def extract_fio_surname_patronymic(name: str) -> Optional[Tuple[str, str]]:
+def _extract_fio_components(name: str) -> Optional[Tuple[str, str, str, Set[str]]]:
     """
-    Extracts normalized (surname, patronymic) from a full Cyrillic FIO in store name.
-    Returns None if the record does not contain a recognizable Surname + Name + Patronymic
-    or appears to be an LLC/corporate entity (ООО/ЗАО/ОАО/ПАО without ИП/ФЛП/СПД).
+    Internal helper returning (norm_surname, norm_patronymic, raw_first_name, raw_fio_tokens)
+    for a full Cyrillic FIO in a store/legal name.
     """
     if not name:
         return None
     t = str(name).lower().replace('ё', 'е')
-    if re.search(r'\b(?:ооо|зао|оао|пао)\b', t) and not re.search(
-        r'\b(?:ип|индивидуальн(?:ый|ого)\s+предпринимател[ья]|флп|фл|спд)\b', t
-    ):
+    if _FIO_CORP_RE.search(t) and not _FIO_INDIV_RE.search(t):
         return None
     t = _strip_leading_accounting_id(t)
-    t = re.sub(r'\bиндивидуальн(?:ый|ого)\s+предпринимател[ья]\b', ' ', t)
-    t = re.sub(r'\b\d+\s*(?:дн(?:ей|я)?|дн)\b', ' ', t)
-    words = [w for w in re.findall(r'[а-я]+', t) if len(w) >= 2 and w not in NON_SURNAME_WORDS]
+    t = _CLEAN_IP_FULL_RE.sub(' ', t)
+    t = _FIO_DAYS_RE.sub(' ', t)
+    words = [w for w in _CYR_WORD_RE.findall(t) if len(w) >= 2 and w not in NON_SURNAME_WORDS]
     if len(words) < 3:
         return None
     for idx in range(2, min(len(words), 6)):
         w = words[idx]
         if w in ('оглы', 'кызы') and idx >= 3:
             surname, first_name, raw_pat = words[idx - 3], words[idx - 2], f"{words[idx - 1]} {w}"
+            raw_tokens = {surname, first_name, words[idx - 1], w}
         elif w.endswith(PATRONYMIC_ENDINGS) and w not in ('оглы', 'кызы'):
             surname, first_name, raw_pat = words[idx - 2], words[idx - 1], w
+            raw_tokens = {surname, first_name, w}
         else:
             continue
         if len(surname) >= 3 and len(first_name) >= 2:
-            return normalize_surname(surname), normalize_patronymic(raw_pat)
+            return normalize_surname(surname), normalize_patronymic(raw_pat), first_name, raw_tokens
     return None
+
+
+def extract_fio_surname_patronymic(name: str) -> Optional[Tuple[str, str]]:
+    """
+    Extracts normalized (surname, patronymic) from a full Cyrillic FIO in store name.
+    Returns None if the record does not contain a recognizable Surname + Name + Patronymic
+    or appears to be an LLC/corporate entity (ООО/ЗАО/ОАО/ПАО without ИП/ФЛП/СПД).
+    """
+    comp = _extract_fio_components(name)
+    return (comp[0], comp[1]) if comp else None
+
+
+def extract_fio_tokens(name: str) -> Set[str]:
+    """Returns the set of raw FIO words (surname, first name, patronymic) if a full FIO is present."""
+    comp = _extract_fio_components(name)
+    return comp[3] if comp else set()
+
+
+def extract_market_units(text: str) -> Dict[str, Set[str]]:
+    """
+    Extracts explicit numbered market/warehouse unit identifiers from a name/address string.
+    e.g. 'Вл Викалина 3 ряд 38 склад (Азиева)' -> {'ряд': {'3'}, 'склад': {'38'}}
+         'Место № 13,14,15' -> {'место': {'13', '14', '15'}}
+         'конт 13-16' -> {'контейнер': {'13', '14', '15', '16'}}
+    """
+    if not text:
+        return {}
+    t = normalize_text(text)
+    units: Dict[str, Set[str]] = {}
+
+    def _add_nums(unit_type: str, num_blob: str) -> None:
+        canon = _MARKET_UNIT_GROUPS[unit_type]
+        bucket = units.setdefault(canon, set())
+        # Expand small ranges like 13-16
+        for rm in _NUM_RANGE_RE.finditer(num_blob):
+            a, b = int(rm.group(1)), int(rm.group(2))
+            if 0 < a <= b and (b - a) <= 10:
+                for x in range(a, b + 1):
+                    bucket.add(str(x))
+            else:
+                bucket.add(rm.group(1))
+                bucket.add(rm.group(2))
+        for n in _LEAD_DIGITS_RE.findall(num_blob):
+            bucket.add(str(int(n)))
+
+    for m in _MARKET_UNIT_RE.finditer(t):
+        if m.group(1):
+            _add_nums(m.group(1), m.group(2))
+        else:
+            _add_nums(m.group(4), m.group(3))
+    return units
 
 
 def extract_detskiy_mir_format(name: str) -> str:
@@ -512,13 +805,13 @@ def extract_detskiy_mir_format(name: str) -> str:
     if not name:
         return ""
     n = str(name).strip().upper().replace("Ё", "Е")
-    if re.match(r'^ДМ\s+МИНИ\b', n):
+    if _DM_MINI_RE.match(n):
         return "ДМ МИНИ"
-    if re.match(r'^ДМ\b', n):
+    if _DM_RE.match(n):
         return "ДМ"
-    if re.match(r'^ЗОО\b', n):
+    if _DM_ZOO_RE.match(n):
         return "ЗОО"
-    if re.match(r'^РЦ\b', n):
+    if _DM_RC_RE.match(n):
         return "РЦ"
     return ""
 
@@ -532,191 +825,164 @@ def _extract_numbered_or_lettered_street(text: str) -> List[str]:
          'пер 5-й' / 'ул. 5-ый переулок' -> ['5_пер']
          'Квартал А' / 'В мкр' -> ['а_квартал'], ['в_мкр']
     """
-    m = re.search(
-        r'(?:^|[^а-яa-z0-9])(\d+)(?:-?(?:й|я|ый|ая|ой|ий|е|ое))?\s*'
-        r'(?:в\.?\s*о\.?\s*)?(линия|квартал|кв-л|квл|мкр-н|мкр|микрорайон)\b',
-        text,
-    )
+    m = _NUM_ST_RE1.search(text)
     if m:
         return [f"{m.group(1)}_{_NUM_UNIT_CANON[m.group(2)]}"]
 
-    m = re.search(
-        r'\b(линия|квартал|кв-л|квл|мкр-н|мкр|микрорайон)\.?\s*(?:№\s*)?(\d+)(?:-?(?:й|я|ый|ая|ой|ий|е|ое))?(?=$|[^а-яa-z0-9])',
-        text,
-    )
+    m = _NUM_ST_RE2.search(text)
     if m:
         return [f"{m.group(2)}_{_NUM_UNIT_CANON[m.group(1)]}"]
 
-    m = re.search(
-        r'(?:^|[^а-яa-z0-9])(\d+)(?:-?(?:й|я|ый|ая|ой|ий)\s*(переулок|пер|проезд|пр-д|улица|ул)\b|\s+(переулок|пер|проезд|пр-д)\s+(?:ул|улица)\b)',
-        text,
-    )
+    m = _NUM_ST_RE3.search(text)
     if m:
         unit = m.group(2) or m.group(3)
         return [f"{m.group(1)}_{_NUM_UNIT_CANON[unit]}"]
 
-    m = re.search(
-        r'\b(переулок|пер|проезд|пр-д|улица|ул)\.?\s*(\d+)-?(?:й|я|ый|ая|ой|ий)\b',
-        text,
-    )
+    m = _NUM_ST_RE4.search(text)
     if m:
         return [f"{m.group(2)}_{_NUM_UNIT_CANON[m.group(1)]}"]
 
-    m = re.search(
-        r'(?:^|[,\s])([а-яa-z])\s+(квартал|кв-л|мкр-н|мкр|микрорайон)'
-        r'(?:\.?\s*(?:,|$|\b(?:дом|д|зд|стр|корп|к|тер|территория)\b|\d))',
-        text,
-    )
+    m = _NUM_ST_RE5.search(text)
     if m:
         return [f"{m.group(1)}_{_NUM_UNIT_CANON[m.group(2)]}"]
 
-    m = re.search(
-        r'\b(квартал|кв-л|мкр-н|мкр|микрорайон)\.?\s+([а-яa-z])(?=$|[\s,])(?!\s*\d)',
-        text,
-    )
+    m = _NUM_ST_RE6.search(text)
     if m:
         return [f"{m.group(2)}_{_NUM_UNIT_CANON[m.group(1)]}"]
 
     return []
 
 
-def extract_address_details(raw_addr: str) -> Tuple[str, str, str, List[str]]:
+def extract_address_details_full(raw_addr: str) -> Tuple[str, str, str, List[str], Set[str]]:
     """
-    Extracts normalized address details:
-    Returns: (base_house, full_house, city, street_tokens)
+    Extracts normalized address details including all detected settlement tokens:
+    Returns: (base_house, full_house, city, street_tokens, all_settlements)
     """
     t = normalize_text(raw_addr)
     # Strip trailing annotations in parentheses
-    t = re.sub(r'[\s,]*\([а-яa-z0-9\s\.\-]+\)\s*$', '', t).strip()
+    t = _TRAILING_PAREN_RE.sub('', t).strip()
     base_house, full_house = extract_house_components(t)
 
-    # Clean address from postal code, municipal 'г.о.' prefix, parenthetical rural-settlement annotations, and unroll internal parentheses
-    addr_clean = re.sub(r'\b\d{6}\b', '', t)
-    addr_clean = re.sub(r'\bг\.?\s*о\.?(?=$|[^а-яa-z])', ' ', addr_clean)
-    addr_clean = re.sub(
-        r'\(\s*[^)]*\b(?:с/п|с/с|с/о|г/п|с/пос|сельсовет|поселение)\b[^)]*\)',
-        ' ',
-        addr_clean,
-    )
+    # Clean address from postal code, municipal 'г.о.' prefix, parenthetical rural-settlement/district annotations
+    addr_clean = _POSTAL_RE.sub('', t)
+    addr_clean = _GO_PREFIX_RE.sub(' ', addr_clean)
+    addr_clean = _PAREN_ADMIN_RE.sub(' ', addr_clean)
     addr_clean_raw_parens = addr_clean
     addr_clean = addr_clean.replace('(', ' , ').replace(')', ' , ').replace('_', ' ')
     # Mask km phrases before street extraction so km digits/units don't pollute street tokens
-    pat_km = r'(?:^|[,\s(])\d+[- ]*(?:й|ой|ий|ый|ая)?\s*(?:\([^)]*\)\s*)?(?:км|километр)\b|\b(?:км|километр)\.?\s*\d+\b'
-    addr_clean_no_km = re.sub(pat_km, ' ', addr_clean, flags=re.IGNORECASE)
+    addr_clean_no_km = _KM_MASK_RE.sub(' ', addr_clean)
     # Canonicalize anniversary street numbers ('30 лет Победы' / '30-летия Победы' -> '30_лет победы')
-    addr_clean_no_km = re.sub(r'\b(\d+)[- ]*лет(?:ия)?\b', r'\1_лет', addr_clean_no_km)
+    addr_clean_no_km = _ANNIV_RE.sub(r'\1_лет', addr_clean_no_km)
 
     parts = [p.strip() for p in addr_clean.split(',') if p.strip()]
 
     city = ""
-    settlement_words = set()
+    settlement_words: Set[str] = set()
+    detected_settlements: Set[str] = set()
 
-    # Check major cities deterministically with word boundaries (supports glued 'гМосква')
+    # Check major cities deterministically in ONE combined pre-compiled scan (supports glued 'гМосква')
     # Skip matches used as street names or districts/regions (e.g. 'р-н Волжский', 'Волжский р-н')
     city_matches = []
-    for mc in sorted(MAJOR_CITIES, key=len, reverse=True):
-        for m_city in re.finditer(rf'(?:^|[^а-яa-z])(?:г\.?\s*)?({re.escape(mc)})(?=$|[^а-яa-z])', t):
-            prefix_ctx = t[max(0, m_city.start(1) - 16):m_city.start(1)]
-            suffix_ctx = t[m_city.end(1):min(len(t), m_city.end(1) + 16)]
-            if re.search(
-                rf'\b(?:{STREET_TYPES}|р-н|р\.?\s*н|район|района|м\.?\s*р-н|обл|область|области|край|края|респ|республика|республики|с/п|с/с|с/о|г/п)\.?\s*$',
-                prefix_ctx,
-            ):
-                continue
-            if not re.search(r'\bг\.?\s*$', prefix_ctx) and re.search(
-                r'^\s+(?:р-н|район|района)\b\s*(?:,|$)|^\s+(?:обл|область|области|край|края|респ|республика|республики|с/п|с/с|с/о|г/п)\b',
-                suffix_ctx,
-            ):
-                continue
-            city_matches.append((m_city.start(1), mc))
-            break
+    for m_city in _MAJOR_CITIES_RE.finditer(t):
+        mc = m_city.group(1)
+        prefix_ctx = t[max(0, m_city.start(1) - 16):m_city.start(1)]
+        suffix_ctx = t[m_city.end(1):min(len(t), m_city.end(1) + 16)]
+        if _MAJOR_CITY_PRE_RE.search(prefix_ctx):
+            continue
+        if not _MAJOR_CITY_G_RE.search(prefix_ctx) and _MAJOR_CITY_SUF_RE.search(suffix_ctx):
+            continue
+        city_matches.append((m_city.start(1), -len(mc), mc))
     if city_matches:
-        city_matches.sort(key=lambda item: (item[0], -len(item[1])))
-        best_city = city_matches[0][1]
+        city_matches.sort()
+        best_city = city_matches[0][2]
         settlement_words.update(best_city.split())
-        if not city:
-            city = best_city
+        detected_settlements.update(best_city.split())
+        city = best_city
 
-    # Check settlement indicators (ignore slash admin abbreviations like 'с/п', 'с/с', 'с/о', 'г/п'
-    # and person initials inside street names like 'С.Юлаева ул', 'Г.Петровой ул', 'Ст.Разина ул')
-    for pat_idx, pat in enumerate([
-        r'\b(?:город|поселок|пос|село|деревня|станица|хутор|пгт|рп|гп|сп)(?:\.\s*|\s+)([а-яa-z0-9\-]+)',
-        r'(?<![/\\])\b(?:г|п|с|д|х|ст)\.(?![/\\])[\s]*([а-яa-z0-9\-]+)',
-        r'(?<![/\\])\b(?:г|п|с|х|ст)\s+([а-яa-z0-9\-]+)',
-        r'\b([а-яa-z0-9\-]+)\s+(?:г|п|с|д|пгт|рп|гп|сп)\b(?![/\\])'
-    ]):
-        for m in re.finditer(pat, addr_clean):
+    # Check settlement indicators (ignore slash admin abbreviations like 'с/п', 'с/с', 'с/о', 'г/п',
+    # person initials inside street names, and digit-starting house tokens like 'д. 2А' / 'д. 6А').
+    # Prefer prefix settlement patterns (pat_idx 0..2) over postfix KLADR format (pat_idx 3) so
+    # comma-less 'р-н Шенкурский с Ровдино' or 'ул. Коммунаров д. 30, г. Донецк' never capture districts/streets.
+    prefix_candidates: List[Tuple[int, int, str]] = []
+    postfix_candidates: List[Tuple[int, int, str]] = []
+    for pat_idx, pat in enumerate(_SETTLEMENT_PATS):
+        for m in pat.finditer(addr_clean):
+            w = m.group(1).strip()
+            if len(w) < 2 or w[0].isdigit():
+                continue
             if pat_idx in (1, 2):
                 before_ctx = addr_clean[max(0, m.start() - 20):m.start()]
                 after_ctx = addr_clean[m.end():min(len(addr_clean), m.end() + 30)]
-                if re.search(rf'(?:\b(?:{STREET_TYPES}|им|имени)\.?\s*|\b[а-яa-z]\.\s*)$', before_ctx):
+                if _SETTLEMENT_BEFORE_RE.search(before_ctx):
                     continue
-                if re.search(
-                    rf'^\s+(?:[а-яa-z]\.\s*)*{STREET_TYPES}(?:\.?\s*(?:,|$|\b(?:дом|д|зд|здание|стр|корп|к)\b)|\s+\d+[а-яa-z]?(?:[/\\]\d+)?(?:\s*(?:,|$|\b(?:к|корп|корпус|стр|строение|лит|литера|кв|пом|оф|маг|м-н|тц|трц|тк)\b)))',
-                    after_ctx,
-                ):
+                if _SETTLEMENT_AFTER_RE.search(after_ctx):
                     continue
-            w = m.group(1).strip()
-            if len(w) >= 2 and w not in {'ул', 'улица', 'дом', 'стр', 'корп', 'кв', 'пом', 'обл', 'область', 'край', 'район', 'рн', 'р-н'}:
+            elif pat_idx == 3:
+                before_ctx = addr_clean[max(0, m.start() - 20):m.start()]
+                if _SETTLEMENT_POSTFIX_BEFORE_RE.search(before_ctx):
+                    continue
+            if w not in {'ул', 'улица', 'дом', 'стр', 'корп', 'кв', 'пом', 'обл', 'область', 'край', 'район', 'рн', 'р-н'}:
                 settlement_words.add(w)
-                if not city and w not in ADDRESS_STOP_WORDS and not w.isdigit():
-                    city = w
+                if w not in ADDRESS_STOP_WORDS:
+                    detected_settlements.add(w)
+                    if pat_idx < 3:
+                        prefix_candidates.append((m.start(), pat_idx, w))
+                    else:
+                        postfix_candidates.append((m.start(), pat_idx, w))
+    if not city:
+        if prefix_candidates:
+            prefix_candidates.sort()
+            city = prefix_candidates[0][2]
+        elif postfix_candidates:
+            postfix_candidates.sort()
+            city = postfix_candidates[0][2]
 
     # Detect administrative regions and districts to prevent them from leaking into street tokens
-    for pat in [
-        r'\b([а-яa-z0-9\-]+)\s+(?:обл|область|области|край|края|респ|республика|республики|р-н|район|района|округ|округа|ао|с/п|с/с|с/о|г/п)\b',
-        r'\b(?:обл|область|области|край|края|респ|республика|республики|р-н|район|района|округ|округа|ао|с/п|с/с|с/о|г/п)\.?\s*([а-яa-z0-9\-]+)',
-    ]:
-        for m in re.finditer(pat, addr_clean):
+    for pat in _ADMIN_REGION_PATS:
+        for m in pat.finditer(addr_clean):
             w = m.group(1).strip()
-            if len(w) >= 2 and w not in {'ул', 'улица', 'дом', 'стр', 'корп', 'кв', 'пом'}:
+            if len(w) >= 2 and not w[0].isdigit() and w not in {'ул', 'улица', 'дом', 'стр', 'корп', 'кв', 'пом'}:
                 settlement_words.add(w)
 
     # Detect city from comma-separated parts if not found (skip street/house-bearing or comma-less whole strings)
     for part in parts:
-        if re.search(rf'\b(?:{STREET_TYPES}|дом|д|зд|здание|стр|корп|кв|рынок)\b', part):
+        if _PART_SKIP_RE.search(part):
             continue
-        words = re.findall(r'[а-яa-z0-9]+', part)
+        words = _ALNUM_WORD_RE.findall(part)
         if len(parts) == 1 and len(words) > 4:
             continue
         if any(w in {'г', 'город', 'пгт', 'рп', 'гп', 'сп', 'п', 'поселок'} for w in words):
-            c_words = [w for w in words if len(w) >= 2 and w not in ADDRESS_STOP_WORDS and not w.isdigit()]
+            c_words = [w for w in words if len(w) >= 2 and w not in ADDRESS_STOP_WORDS and not w[0].isdigit()]
             if c_words:
                 settlement_words.update(c_words)
+                detected_settlements.update(c_words)
                 if not city:
                     city = ' '.join(c_words)
 
     # Extract clean street tokens using explicit street patterns on text without km
     # Inside explicit street patterns (e.g. 'ул. Московская'), region adjectives are valid street names
-    explicit_street_stop_words = ADDRESS_STOP_WORDS - REGION_ADJECTIVES
     city_tokens = set(city.split()) if city else set()
-    street_words = []
-    explicit_fallback_words = []
-    for pat in STREET_PATTERNS:
-        for m in re.finditer(pat, addr_clean_no_km):
-            cand = m.group(1).strip()
-            cand = re.split(
-                r'(?<=[а-яa-z])\s+\d+(?!-[а-яa-z])\b|\s+\b(?:дом|д|зд|стр|корп|к|пом|оф|кв|ртт|маг|магазин|рынок|кафе|павильон|место|бутик|контейнер|тц|трц|тк)\b',
-                cand,
-            )[0]
-            cand = re.sub(r'^\d+(?![\d_])\s*|(?:\s+|^)\d+$', '', cand).strip()
-            cand_tokens = re.findall(r'[а-яa-z0-9_]+', cand)
+    street_words: List[str] = []
+    explicit_fallback_words: List[str] = []
+    for pat in _STREET_PATTERNS_RE:
+        for m in pat.finditer(addr_clean_no_km):
+            cand = _STREET_CAND_SPLIT_RE.split(m.group(1).strip())[0]
+            cand = _STREET_CAND_TRIM_RE.sub('', cand).strip()
+            cand_tokens = _WORD_RE.findall(cand)
             words = [
                 w for w in cand_tokens
-                if len(w) >= 3 and w not in explicit_street_stop_words and w not in settlement_words and ('_' in w or not any(c.isdigit() for c in w))
+                if len(w) >= 3 and w not in EXPLICIT_STREET_STOP_WORDS and w not in settlement_words and ('_' in w or not any(c.isdigit() for c in w))
             ]
             if not words:
                 # Preserve street names matching an oblast adjective (e.g. 'Московская обл, Подольск, ул. Московская')
                 words = [
                     w for w in cand_tokens
-                    if len(w) >= 3 and w not in explicit_street_stop_words and w not in city_tokens and ('_' in w or not any(c.isdigit() for c in w))
+                    if len(w) >= 3 and w not in EXPLICIT_STREET_STOP_WORDS and w not in city_tokens and ('_' in w or not any(c.isdigit() for c in w))
                 ]
             if words:
                 street_words = words
                 break
             if not explicit_fallback_words and ',' not in m.group(0):
-                # Remember stopword/city-named explicit street (e.g. 'Набережная ул', 'Российская ул', 'Ананур ул')
-                # to use only if the address is not a numbered line/quarter/lane (e.g. '1 Линия ул', '4 Квартал ул')
                 cand_fb = [
                     w for w in cand_tokens
                     if len(w) >= 3 and not any(c.isdigit() for c in w) and (
@@ -728,39 +994,39 @@ def extract_address_details(raw_addr: str) -> Tuple[str, str, str, List[str]]:
         if street_words:
             break
 
-    # Numbered/lettered lines, quarters, microdistricts, lanes (e.g. '1 Линия ул', '4 Квартал ул', '35-й мкр', 'пер 5-й', 'В мкр')
+    # Numbered/lettered lines, quarters, microdistricts, lanes (e.g. '1 Линия ул', '4 Квартал ул', '35-й мкр')
     if not street_words:
         street_words = _extract_numbered_or_lettered_street(addr_clean_no_km)
 
-    # Restore explicit stopword or village-named street (e.g. 'Набережная ул', 'Российская ул', 'Россия пр-кт', 'Ананур ул')
+    # Restore explicit stopword or village-named street (e.g. 'Набережная ул', 'Российская ул', 'Ананур ул')
     if not street_words and explicit_fallback_words:
         street_words = explicit_fallback_words
 
     # Fallback if street pattern didn't match: exclude all region/city/settlement/stop words
     if not street_words:
-        # Cut off trailing house/shop details (e.g. 'кв-л Металлург 16 РТТ маг."Бытовая химия"' -> '... Металлург',
-        # 'мкр Зелёный, д. 64, Новые ряды маг Бытовая Химия' -> '... зеленый')
-        # Preserve leading microdistricts ('м-н Горняцкий, д. 5') and standalone landmarks ('Первомайский рынок')
-        fb_tail_re = (
-            r'\b(?:дом|здание|ртт|магазин|павильон|контейнер|бутик|тц|трц|тк)\b'
-            r'|\b(?:д|зд)\.?\s*(?:№\s*)?\d+[а-яa-z]?\b'
-            r'|\bмаг(?:\.|(?=\s|$|["«„,]))'
-            r'|\b\d+[а-яa-z]?(?:[/\\]\d+)?\s+(?:ртт|маг|магазин|тц|трц|тк|павильон)\b'
-        )
-        addr_no_parens = re.sub(r'\([^)]*\)', ' ', addr_clean_raw_parens).replace('_', ' ')
-        addr_no_parens_no_km = re.sub(pat_km, ' ', addr_no_parens, flags=re.IGNORECASE)
-        addr_no_parens_no_km = re.sub(r'\b(\d+)[- ]*лет(?:ия)?\b', r'\1_лет', addr_no_parens_no_km)
-        fb_no_parens = re.split(fb_tail_re, addr_no_parens_no_km)[0]
-        fb_text = re.split(fb_tail_re, addr_clean_no_km)[0]
+        addr_no_parens = _PARENS_ANY_RE.sub(' ', addr_clean_raw_parens).replace('_', ' ')
+        addr_no_parens_no_km = _KM_MASK_RE.sub(' ', addr_no_parens)
+        addr_no_parens_no_km = _ANNIV_RE.sub(r'\1_лет', addr_no_parens_no_km)
+        fb_no_parens = _FB_TAIL_RE.split(addr_no_parens_no_km)[0]
+        fb_text = _FB_TAIL_RE.split(addr_clean_no_km)[0]
         for candidate_src in (fb_no_parens, fb_text, addr_clean_no_km):
-            all_words = re.findall(r'[а-яa-z0-9_]+', candidate_src)
+            all_words = _WORD_RE.findall(candidate_src)
             for w in all_words:
                 if len(w) >= 3 and w not in ADDRESS_STOP_WORDS and w not in settlement_words and ('_' in w or not any(c.isdigit() for c in w)):
-                    if not city or w not in city.split():
+                    if not city or w not in city_tokens:
                         street_words.append(w)
             if street_words:
                 break
 
+    return base_house, full_house, city, street_words, detected_settlements
+
+
+def extract_address_details(raw_addr: str) -> Tuple[str, str, str, List[str]]:
+    """
+    Extracts normalized address details:
+    Returns: (base_house, full_house, city, street_tokens)
+    """
+    base_house, full_house, city, street_words, _ = extract_address_details_full(raw_addr)
     return base_house, full_house, city, street_words
 
 
@@ -793,7 +1059,7 @@ def get_address_blocking_keys(
     keys = []
     city_token = city.split()[0] if city else ""
 
-    if not store_code and store_name:
+    if store_code is None and store_name:
         store_code = extract_store_code(store_name)
 
     # Geographically anchored code keys (city + code or street + code)
@@ -831,4 +1097,3 @@ def get_address_blocking_keys(
                 keys.append((f"{stem}_km{km}", "km"))
 
     return keys
-

@@ -1729,6 +1729,254 @@ def test_novikov_old286_restored_and_village_named_llc_osoka_vs_sonkovo():
     assert res_sr[0][1] == STATUS_UNIQUE
 
 
+def make_row_legal(id_val, name, legal, addr, is_vendor, dist="Сладкая жизнь плюс ООО", subnetwork="Ru_Test", street=None):
+    return (
+        str(id_val),
+        name,
+        legal,
+        addr,
+        street if street is not None else ("Россия, " + addr),
+        str(is_vendor),
+        subnetwork,
+        "MD",
+        "food",
+        dist,
+        "2020-01-01",
+    )
+
+
+def test_p0_fio_patronymic_guard_and_store_code_cleanup():
+    """
+    P0 Precision + Recall:
+    - Different surnames sharing a patronymic at the same address must NOT merge.
+    - Minor surname typo (Хейрхабаров vs Хеирхабаров) and shared shop brand (м-н Людмила) or leading ID (2309) MUST still merge.
+    - Different leading accounting IDs (31305 vs 58781) must NOT block matching.
+    - '100% п/о', 'дог№7', 'Гастроном №1'/'Оптовик №1' must NOT cause false code merges.
+    """
+    # 1. Different surnames sharing patronymic -> reject
+    for n1, n2, addr in [
+        ("ИП КЯМАЛОВА НАТАЛЬЯ ВИКТОРОВНА", "ИП СТЕПАНОВА ТАТЬЯНА ВИКТОРОВНА", "109341, Москва г, Братиславская ул, дом № 8"),
+        ("Калоев Хетаг Радионович", "Гобаев Хетаг Русланович", "362013, Северная Осетия - Алания Респ, Владикавказ г, Промышленная 6-я ул, дом № 6"),
+    ]:
+        r1 = make_row_legal(1, n1, n1, addr, 0)
+        r2 = make_row_legal(2, n2, n2, addr, 0)
+        res = OutletsDeduplicator([OutletRecord(0, r1, COL_INDICES), OutletRecord(1, r2, COL_INDICES)]).run()
+        assert len(res) == 2 and res[0][0] != res[1][0]
+
+    # 2. Surname typo (Хейрхабаров vs Хеирхабаров) -> IDENTICAL
+    r_kh1 = make_row_legal(10, "Хейрхабаров Галиб Шахали оглы -Адрес доставки_225", "", "г. Москва, ул. Ленина, д. 10", 1)
+    r_kh2 = make_row_legal(11, "ИП Хеирхабаров Галиб Шахали Оглы", "ИП Хеирхабаров Галиб Шахали Оглы", "г. Москва, ул. Ленина, д. 10", 0)
+    res_kh = OutletsDeduplicator([OutletRecord(0, r_kh1, COL_INDICES), OutletRecord(1, r_kh2, COL_INDICES)]).run()
+    assert len(res_kh) == 2 and res_kh[0][0] == res_kh[1][0] and res_kh[1][1] == STATUS_IDENTICAL
+
+    # 3. Different IPs sharing explicit shop signboard (м-н Людмила) -> SIMILAR
+    r_l1 = make_row_legal(20, "ИП Осокина Надежда Леонидовна М-н Людмила Кикнур пгт, Просвещения ул, дом № 3", "", "612300, Кировская обл, пгт Кикнур, ул Просвещения, д. 3", 1)
+    r_l2 = make_row_legal(21, "ИП Мосунова Ольга Ивановна м-н Людмила пгт Кикнур, ул Просвещения, д. 3", "ИП Мосунова Ольга Ивановна", "612300, Кировская обл, пгт Кикнур, ул Просвещения, д. 3", 0)
+    res_l = OutletsDeduplicator([OutletRecord(0, r_l1, COL_INDICES), OutletRecord(1, r_l2, COL_INDICES)]).run()
+    assert len(res_l) == 2 and res_l[0][0] == res_l[1][0] and res_l[1][1] == STATUS_SIMILAR
+
+    # 4. Different leading IDs (31305 vs 58781) on same outlet -> IDENTICAL
+    r_sp1 = make_row_legal(30, '58781 Спринчук Е.И. ФЛ маг. "Домик"', "", 'г. Макеевка пос Шахта 21 ул. 40 лет Октября 7 РТТ маг. "Домик"', 1)
+    r_sp2 = make_row_legal(31, '31305.маг. Домик Спринчук Е.И. ФЛ', "", '286144, ДНР, г. Макеевка, ул. 40 лет Октября, д. 7', 0)
+    res_sp = OutletsDeduplicator([OutletRecord(0, r_sp1, COL_INDICES), OutletRecord(1, r_sp2, COL_INDICES)]).run()
+    assert len(res_sp) == 2 and res_sp[0][0] == res_sp[1][0] and res_sp[1][1] == STATUS_IDENTICAL
+
+    # 5. '100% п/о', 'Гастроном №1'/'Оптовик №1', 'дог№7' must NOT merge unrelated outlets
+    bad_pairs = [
+        (
+            make_row_legal(40, "ИП Исламова Ильмира Миргазияновна 100% п/о", "", "452757, Башкортостан Респ, Туймазы г, Чапаева ул, дом № 28", 1),
+            make_row_legal(41, "ИП Мишаков Алексей Викторович 100% п/о", "ИП Мишаков Алексей Викторович", "452750, Башкортостан Респ, Туймазы г", 0),
+        ),
+        (
+            make_row_legal(42, "Башкирская Гастроном №1", "", "Дагестан респ, Махачкала г", 1),
+            make_row_legal(43, 'Магазин "Оптовик №1" Нахимова 11', "", "367003, Дагестан Респ, г Махачкала, ул Нахимова, д. 11", 0),
+        ),
+        (
+            make_row_legal(44, "Федотов Сергей Васильевич (дог№7/69/13)-г.Кяхта ул.Ленина м-н Ника", "", "г.Кяхта ул.Ленина м-н Ника", 1),
+            make_row_legal(45, "Гончарова Э.Ф.ИП №7 (ст-ца Незлобная, ул.Ленина, зд. 224в)", "ИП Гончарова Эльмира Фахраддиновна", "357808, Ставропольский край, Незлобная ст-ца, Ленина ул, дом № 224, корпус в", 0),
+        ),
+    ]
+    for m_r, d_r in bad_pairs:
+        res_b = OutletsDeduplicator([OutletRecord(0, m_r, COL_INDICES), OutletRecord(1, d_r, COL_INDICES)]).run()
+        assert len(res_b) == 1 and res_b[0][1] == STATUS_UNIQUE
+
+
+def test_p1_precision_hyphen_city_short_prefix_and_market_units():
+    """
+    P1 Precision:
+    - Hyphenated city 'Ростов-на-Дону' must not bypass address-in-name guard (Камелия vs Легион).
+    - Leading abbreviated city prefixes ('Вл', 'Моз') must not merge different shops at same address.
+    - Conflicting market stall/warehouse numbers ('склад 38' vs 'склад 22') must NOT merge.
+    """
+    neg_pairs = [
+        (
+            make_row_legal(1, "Легион ООО г. Ростов-на-Дону, ул. Липовая, д. 2", "", "344065, Ростовская обл, Ростов-на-Дону г, Липовая ул, дом № 2", 1),
+            make_row_legal(2, "Камелия ООО г. Ростов-на-Дону, ул. Липовая, зд. 2", 'ООО "Камелия"', "344065, Ростовская обл, Ростов-на-Дону г, Липовая ул, зд. № 2", 0),
+        ),
+        (
+            make_row_legal(3, "Вл Бородинский (Бородинская 1)", "ИП Алехина Наталья Владимировна", "362025, Северная Осетия - Алания Респ, Владикавказ г, Бородинская ул, дом № 1", 0, dist="ФРЕГАТ. ООО"),
+            make_row_legal(4, "Вл Анечка (Бородинская 1)", "ИП Элканишкили В.И.", "362025, Северная Осетия - Алания Респ, Владикавказ г, Бородинская ул, дом № 1", 0, dist="ФРЕГАТ. ООО"),
+        ),
+        (
+            make_row_legal(5, "ТОМАЕВ АСЛАН викалина ряд 3 склад 22", "", "Владикавказская ул., 44, Владикавказ, Респ. Северная Осетия-Алания", 1),
+            make_row_legal(6, "Вл Викалина 3 ряд 38 склад (Азиева)", 'ООО "ФРЕГАТ"', "362043, Северная Осетия - Алания Респ, Владикавказ г, Владикавказская ул, дом № 44", 0, dist="ФРЕГАТ. ООО"),
+        ),
+    ]
+    for r1, r2 in neg_pairs:
+        res = OutletsDeduplicator([OutletRecord(0, r1, COL_INDICES), OutletRecord(1, r2, COL_INDICES)]).run()
+        if r1[COL_INDICES['IsVendor']] == '1':
+            assert len(res) == 1 and res[0][1] == STATUS_UNIQUE
+        else:
+            assert len(res) == 2 and res[0][0] != res[1][0]
+
+
+def test_p2_legal_name_recall_precision_downgrade_and_filters():
+    """
+    P2 Юридическое название + Row & National Master Filtering:
+    - Recall: Name='Офис' (Legal='ООО Рассмед-сервис') matches 'Россмед-сервис ООО' at same address.
+    - Recall: Name='Договор реализации' (Legal='ИП Килинкарова С.В.') matches 'Килинкарова С.В. ИП'.
+    - Precision reject: address-only Names with conflicting Legal ('Транспортная 17а' Байсунгурова vs Дьяченко) do NOT merge;
+      instead Байсунгурова merges with her own record 'Байсунгурова Е.Ю., Моздок'.
+    - Precision downgrade: shared shop signboard ('Вл Гастроном Халва') with different Legal ('ИП Дзапаров' vs 'ИП Плиева') -> STATUS_SIMILAR.
+    - Corrupted IsVendor rows are filtered out; inactive national masters skipped only when 0 distrib rows of that network exist.
+    """
+    from deduplicator import filter_valid_rows, filter_inactive_national_masters
+
+    # 1. Legal recall boost: Офис -> Россмед-сервис
+    m_ros = make_row_legal(1, "Россмед-сервис ООО", "Россмед-сервис ООО", "610014, Кировская обл, Киров г, Пугачева ул, 1, Б,", 1)
+    d_ros = make_row_legal(2, "Офис", 'ООО "Рассмед-сервис"', ",610035, Кировская обл, Киров г, Пугачева ул, 1, б,", 0)
+    res_ros = OutletsDeduplicator([OutletRecord(0, m_ros, COL_INDICES), OutletRecord(1, d_ros, COL_INDICES)]).run()
+    assert len(res_ros) == 2 and res_ros[0][0] == res_ros[1][0]
+
+    # 2. Legal recall boost: Договор реализации -> Килинкарова
+    m_kil = make_row_legal(10, "Килинкарова Светлана Васильевна ИП", "", "309516, Белгородская обл, Старый Оскол г, Лесной мкр, дом № 9", 1)
+    d_kil = make_row_legal(11, "Договор реализации", "ИП Килинкарова Светлана Васильевна", "309516, Белгородская обл, Старый Оскол г, Лесной мкр, дом № 9", 0)
+    res_kil = OutletsDeduplicator([OutletRecord(0, m_kil, COL_INDICES), OutletRecord(1, d_kil, COL_INDICES)]).run()
+    assert len(res_kil) == 2 and res_kil[0][0] == res_kil[1][0]
+
+    # 3. Address-only Name conflict reject + Legal recall match to own record
+    d_bay1 = make_row_legal(20, "Транспортная, 17 а", "ИП Байсунгурова Елена Юрьевна", "!!ИНДЕКС!!, РСО-А, Моздокский р-н, г. Моздок, Транспортная, 17 а", 0, dist="МЕДЧЕСТА-М ООО")
+    d_dya = make_row_legal(21, "Транспортная,  17а", "ИП Дьяченко Диана Юрьевна", "!!ИНДЕКС!!, РСО-А, Моздокский р-н, г. Моздок, Транспортная,  17а", 0, dist="МЕДЧЕСТА-М ООО")
+    d_bay2 = make_row_legal(22, "Байсунгурова Е.Ю., Моздок", "ИП Байсунгурова Елена Юрьевна", "363758, Северная Осетия - Алания Респ, Моздокский р-н, Моздок г, Транспортная ул, дом № 17, корпус А", 0, dist="РЕНЕССАНС ООО")
+    res_bd = OutletsDeduplicator([OutletRecord(i, r, COL_INDICES) for i, r in enumerate([d_bay1, d_dya, d_bay2])]).run()
+    by_id = {r[2][COL_INDICES['id']]: r for r in res_bd}
+    assert by_id['20'][0] == by_id['22'][0]
+    assert by_id['21'][0] != by_id['20'][0] and by_id['21'][1] == STATUS_UNIQUE
+
+    # 4. Shared shop signboard + different Legal -> downgraded from IDENTICAL to SIMILAR
+    d_h1 = make_row_legal(30, "Вл Гастроном Халва Дзапаров (Васо Абаева 87)", "ИП Дзапаров Х. М.", "362007, Северная Осетия - Алания Респ, Владикавказ г, Васо Абаева ул, дом № 87", 0, dist="ФРЕГАТ. ООО")
+    d_h2 = make_row_legal(31, "Вл Гастроном Халва (Васо Абаева 87)", "ИП Плиева Софья Павловна", "362007, Северная Осетия - Алания Респ, Владикавказ г, Васо Абаева ул, дом № 87", 0, dist="ФРЕГАТ. ООО")
+    res_h = OutletsDeduplicator([OutletRecord(0, d_h1, COL_INDICES), OutletRecord(1, d_h2, COL_INDICES)]).run(include_similarity=True)
+    assert len(res_h) == 2 and res_h[0][0] == res_h[1][0]
+    assert res_h[1][1] == STATUS_SIMILAR and res_h[1][3] <= 85.0
+
+    # 5. filter_valid_rows & filter_inactive_national_masters
+    r_ok0 = make_row(100, "Маг 1", "г. Москва, ул. Ленина, д. 1", 0, dist="Сладкая жизнь плюс ООО")
+    r_ok1 = make_row(101, "Маг 1", "г. Москва, ул. Ленина, д. 1", 1, dist="СПЛАТ ГЛОБАЛ")
+    r_nat1 = make_row(102, "X5 H085", "г. Москва, ул. Ленина, д. 2", 1, dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ")
+    r_nat0 = make_row(103, "Дискаунтер_H085", "г. Москва, ул. Ленина, д. 2", 0, dist="ПЯТЁРОЧКА")
+    r_bad = make_row(104, "Bad", "г. Москва", "Ru_Санвей", dist="1900-01-01")
+
+    valid, skipped = filter_valid_rows([r_ok0, r_ok1, r_nat1, r_bad], COL_INDICES)
+    assert len(valid) == 3 and skipped == [('104', 'Ru_Санвей')]
+
+    # Without any ПЯТЁРОЧКА in IsVendor=0 -> r_nat1 is skipped
+    kept_no_nat, n_skip = filter_inactive_national_masters([r_ok0, r_ok1, r_nat1], COL_INDICES)
+    assert n_skip == 1 and len(kept_no_nat) == 2
+
+    # With even 1 ПЯТЁРОЧКА in IsVendor=0 -> r_nat1 is KEPT automatically
+    kept_with_nat, n_skip2 = filter_inactive_national_masters([r_ok0, r_ok1, r_nat1, r_nat0], COL_INDICES)
+    assert n_skip2 == 0 and len(kept_with_nat) == 4
+
+
+def test_audit_regression_guards_settlements_corp_bridges_legal_abbreviations():
+    """
+    Regression guards discovered during full Capitals deduplication diff audit:
+    - Comma-less district + prefix settlement ('р-н Шенкурский с Ровдино', 'р-н Вожегодский рп Вожега',
+      'ул. Коммунаров д. 30, г. Донецк') must not misparse district/street as city.
+    - Parent city + subordinate settlement ('г. Макеевка, пос. Угольщик' vs 'с. Угольщик') must match identically.
+    - 'ТД'/'ТК' bridges ('Усть-Люга ТД ООО', 'АСА ТД ООО' vs 'ТД АСА ООО') must not trigger false legal conflicts.
+    - Copied non-entity legal names ('Прошка №19 Гидротех., 27 А', 'Продукты') and abbreviated FIOs/LLC acronyms
+      ('Павлова Н.С.' vs 'ИП Павлова Наталья Сергеевна', 'Мир косметики ООО' vs 'МК') must not downgrade IDENTICAL.
+    - Abbreviated FIO legal recall ('Договор реализации' [ИП Лепихина Лариса Петровна] vs 'Лепихина Л.П. ИП') matches.
+    - 'Советская 19 Магазин 42' vs 'Советская 19 Аптека 19' must NOT merge.
+    - 'ул. Привокзальная, 1 склад №33' parses house=1 and market_units={'склад': {'33'}}.
+    """
+    # 1. Comma-less district + settlement, street + д. 30 + г. Донецк, parent+sub-settlement
+    ident_pairs = [
+        (
+            make_row_legal(1, "ИП Сафонова Ольга Александровна", "ИП Сафонова Ольга Александровна", "Архангельская область р-н Шенкурский с Ровдино ул Ленина д. 46", 0),
+            make_row_legal(2, "Сафонова Ольга Александровна (3 УПД)", "ИП Сафонова Ольга Александровна", "165170, Архангельская область, р-н Шенкурский, с Ровдино, ул Ленина, д. 46", 0),
+        ),
+        (
+            make_row_legal(3, 'ООО "Контакт"', 'ООО "Контакт"', "Вологодская область р-н Вожегодский рп Вожега ул Октябрьская д. 52Б", 0),
+            make_row_legal(4, 'ООО "Контакт"', 'ООО "Контакт"', "162160, Вологодская область, р-н Вожегодский, рп Вожега, ул Октябрьская, д. 52б", 0),
+        ),
+        (
+            make_row_legal(5, "Слава ЧП", "", "ул. Коммунаров д. 30, Кировский район, г. Донецк", 1),
+            make_row_legal(6, "6203.маг. Слава СЛАВА ООО", 'ООО "СЛАВА"', "283095, Донецкая Народная Республика, г.о. Донецк, г. Донецк, ул. Коммунаров, д. 30", 0),
+        ),
+        (
+            make_row_legal(7, '31418 Повалюхина Татьяна Петровна ФЛП маг."Продукты"', "", 'Обл р-н. Макеевский с. Угольщик ул. Садовая 1 РТТ маг."Продукты"', 1),
+            make_row_legal(8, "ПОВАЛЮХИНА Т.П. ИП", "ФИЗИЧЕСКОЕ ЛИЦО-ПРЕДПРИНИМАТЕЛЬ ПОВАЛЮХИНА ТАТЬЯНА ПЕТРОВНА", "ДНР, г. Макеевка, Горняцкий р-н, пос. Угольщик, ул. Садовая, д.1", 0),
+        ),
+        (
+            make_row_legal(9, "Усть-Люга ТД ООО", "", "Кировская обл, Вятскополянский р-н, Усть-Люга д, Советская ул, д. 26а", 1),
+            make_row_legal(10, "Усть-Люга ТД ООО", 'ООО "ТД УСТЬ-ЛЮГА"', "Кировская обл, Вятскополянский р-н, Усть-Люга д, Советская ул, д. 26а", 0),
+        ),
+        (
+            make_row_legal(11, "АСА ТД ООО", "", "Краснодарский край, Новороссийск г, Осоавиахима ул, дом 212", 1),
+            make_row_legal(12, "ТД АСА ООО", 'ООО "ТД "АСА"', "353900, Краснодарский край, Новороссийск г, Осоавиахима ул, дом № 212", 0),
+        ),
+        (
+            make_row_legal(13, "Павлова Н.С. договор (п. Сотнур)", "Павлова Н.С. договор (п. Сотнур)", "РМЭ, п. Сотнур, ул.Центральная, д. 29", 1),
+            make_row_legal(14, "Павлова Н.С.", "ИП Павлова Наталья Сергеевна", "Республика Марий Эл, р-н Волжский, п Сотнур, ул. Центральная, д. 29", 0),
+        ),
+        (
+            make_row_legal(15, "Мир косметики ООО", "", "г. Краснодар, ул. Красная, д. 6", 1),
+            make_row_legal(16, 'ООО "Мир косметики" 21 дн', 'ООО "МК"', "г. Краснодар, ул. Красная, д. 6", 0),
+        ),
+    ]
+    for r1, r2 in ident_pairs:
+        res = OutletsDeduplicator([OutletRecord(0, r1, COL_INDICES), OutletRecord(1, r2, COL_INDICES)]).run(include_similarity=True)
+        assert len(res) == 2 and res[0][0] == res[1][0], f"Failed merge for {r1[1]} vs {r2[1]}"
+        assert res[1][1] == STATUS_IDENTICAL, f"Expected IDENTICAL for {r1[1]} vs {r2[1]}, got {res[1][1]} ({res[1][3]})"
+
+    # 2. Abbreviated FIO legal recall: Лепихина Л.П. ИП vs Договор реализации [ИП Лепихина Лариса Петровна]
+    m_lep = make_row_legal(20, "Лепихина Л.П. ИП Народный бульвар 101", "", "308009, Белгородская обл, Белгород г, Народный б-р, дом 101", 1)
+    d_lep = make_row_legal(21, "Договор реализации Народный бульвар, 101", "ИП Лепихина Лариса Петровна", "308000, Белгородская обл, Белгород г, Народный б-р, дом № 101", 0)
+    res_lep = OutletsDeduplicator([OutletRecord(0, m_lep, COL_INDICES), OutletRecord(1, d_lep, COL_INDICES)]).run()
+    assert len(res_lep) == 2 and res_lep[0][0] == res_lep[1][0]
+
+    # 3. Советская 19 Магазин 42 vs Советская 19 Аптека 19 must NOT merge
+    d_m42 = make_row_legal(30, "Советская 19  Магазин 42", "Советская 19  Магазин 42", "Советская 19  Магазин 42 г. Каспийск", 0)
+    d_a19 = make_row_legal(31, "Советская 19 Аптека 19", "Советская 19 Аптека 19", "Советская 19 Аптека 19 г. Каспийск", 0)
+    res_sa = OutletsDeduplicator([OutletRecord(0, d_m42, COL_INDICES), OutletRecord(1, d_a19, COL_INDICES)]).run()
+    assert len(res_sa) == 2 and res_sa[0][0] != res_sa[1][0]
+
+    # 4. '1 склад №33' house & market unit parsing
+    rec_sk = OutletRecord(0, make_row_legal(40, "г. Черкесск, ул. Привокзальная, 1 склад №33", 'ООО "ОПУС"', "г. Черкесск, ул. Привокзальная, 1 склад №33", 0), COL_INDICES)
+    assert rec_sk.base_house == "1"
+    assert rec_sk.market_units == {"склад": {"33"}}
+
+    # 5. Guarded exact-twin attachment (Step 2b & Step 3b):
+    # Truncated Name twin with cleared umbrella legal attaches to same master group as its identical twin,
+    # while a conflicting surname at the same address never piggybacks.
+    m_zap = make_row_legal(50, "Запорожцева И.Н. ФЛП", "", "ДНР, г. Донецк, Киевский район, ул. Аристова, д. 20/3", 1)
+    d_zap1 = make_row_legal(51, "39061. маг. Товары для дома (напротив рынка) Запор", "ИП Запорожцева Инна Николаевна", "283054, ДНР, г. Донецк, ул. Аристова, д. 20/3", 0, dist="ДИСТРИБЬЮТОР ООО")
+    d_zap2 = make_row_legal(52, "39061. маг. Товары для дома (напротив рынка) Запор", "", "283054, ДНР, г. Донецк, ул. Аристова, д. 20/3", 0, dist="ДИСТРИБЬЮТОР ООО")
+    d_other = make_row_legal(53, "Петрова Анна Сергеевна", "ИП Петрова Анна Сергеевна", "283054, ДНР, г. Донецк, ул. Аристова, д. 20/3", 0, dist="ДИСТРИБЬЮТОР ООО")
+    res_zap = OutletsDeduplicator([
+        OutletRecord(i, r, COL_INDICES) for i, r in enumerate([m_zap, d_zap1, d_zap2, d_other])
+    ]).run(include_similarity=True)
+    by_id_z = {r[2][COL_INDICES['id']]: r for r in res_zap}
+    assert by_id_z['50'][0] == by_id_z['51'][0] == by_id_z['52'][0]
+    assert by_id_z['53'][0] != by_id_z['50'][0] and by_id_z['53'][1] == STATUS_UNIQUE
+
+
+
+
+
 
 
 

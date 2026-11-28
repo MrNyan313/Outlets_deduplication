@@ -24,16 +24,21 @@ from config import (
 )
 from normalizer import (
     extract_address_details,
+    extract_address_details_full,
     extract_house_components,
     get_address_blocking_keys,
     extract_store_code,
+    extract_leading_accounting_id,
     clean_store_name,
     normalize_text,
     extract_detskiy_mir_format,
     extract_km,
     stem_street_token,
     extract_fio_surname_patronymic,
+    extract_fio_tokens,
+    extract_market_units,
     normalize_surname,
+    LEGAL_FORMS,
     NON_SURNAME_WORDS,
     ADDRESS_STOP_WORDS,
 )
@@ -49,8 +54,87 @@ STREET_OPTIONAL_TOKENS = {
 _ADDR_NAME_NOISE = ADDRESS_STOP_WORDS | {
     'пр', 'кт', 'д', 'к', 'с', 'п', 'г', 'р', 'н', 'л', 'ца', 'он',
     'помещ', 'корп', 'стр', 'лит', 'з', 'зд', 'влд', 'вл', 'уч',
-    'обл', 'респ', 'рф', 'до', 'б',
+    'обл', 'респ', 'рф', 'до', 'б', 'двлд',
 }
+
+# Generic non-brand words that alone do NOT prove two distinct FIOs or legal entities are the same shop
+_GENERIC_ENTITY_WORDS = {
+    'продукты', 'прод', 'хозтовары', 'бытовая', 'химия', 'хозмаг', 'офис',
+    'договор', 'реализации', 'реализация', 'розница', 'опт', 'склад', 'база',
+    'рынок', 'павильон', 'контейнер', 'бутик', 'место', 'отдел', 'секция',
+    'этаж', 'фарм', 'аптека', 'товары', 'для', 'основной', 'резерв',
+    'торговый', 'центр', 'комплекс', 'здание', 'помещение',
+}
+
+_GENERIC_LEGAL_PLACEHOLDERS = {
+    'конечный потребитель', 'частное лицо', 'физ лицо', 'физическое лицо',
+    'розничный покупатель', 'покупатель', 'население', 'сотрудники',
+}
+
+_CORP_BRIDGE = r'(?:(?:тд|тк|тпк|гк|рс)[\s"\'«»„“”]+)?'
+_CORP_NAME_RE = re.compile(
+    rf'\b(?:ооо|зао|оао|пао|ао)[\s"\'«»„“”]+{_CORP_BRIDGE}([а-яa-z0-9\-]{{2,}})\b'
+    rf'|\b([а-яa-z0-9\-]{{2,}})[\s"\'«»„“”]+{_CORP_BRIDGE}(?:ооо|зао|оао|пао|ао)\b'
+)
+_EXPLICIT_ENTITY_MARKER_RE = re.compile(r'\b(?:ооо|зао|оао|пао|ао|ип|флп|фл|чп|спд)\b')
+_LEGAL_MARKER_RE = re.compile(
+    r'\b(?:ооо|зао|оао|пао|ао|ип|флп|фл|чп|спд|райпо|потребобществ[оа]|пк|кфх|гкфх|'
+    r'индивидуальн(?:ый|ого)|обществ[оа]|физическ(?:ое|ого))\b'
+)
+_DIST_ADDR_REGION_RE = re.compile(
+    r'\b([а-яa-z\-]{3,})\s+(?:р-н|р-он|район|района|обл|область|край|респ)\b|\b(?:р-н|р-он|район)\.?\s+([а-яa-z\-]{3,})'
+)
+_ALNUM_PART_RE = re.compile(r'[0-9а-яa-z]+')
+_SHORT_CORP_RE = re.compile(r'\b(?:ооо|зао|оао|пао)\b')
+_FIO_SPLIT_RE = re.compile(r'[\s\-]+')
+
+
+def filter_valid_rows(rows: List[tuple], col_indices: Dict[str, int]) -> Tuple[List[tuple], List[Tuple[str, str]]]:
+    """
+    Filters out malformed rows where IsVendor is neither '0' nor '1' (e.g. shifted CSV/Excel columns).
+    Returns: (valid_rows, skipped_info) where skipped_info is [(id, raw_is_vendor), ...].
+    """
+    iv_idx = col_indices['IsVendor']
+    id_idx = col_indices['id']
+    valid_rows: List[tuple] = []
+    skipped: List[Tuple[str, str]] = []
+    for row in rows:
+        raw_iv = str(row[iv_idx]).strip() if iv_idx < len(row) and row[iv_idx] is not None else ""
+        if raw_iv in ('0', '1'):
+            valid_rows.append(row)
+        else:
+            rid = str(row[id_idx]).strip() if id_idx < len(row) and row[id_idx] is not None else "?"
+            skipped.append((rid, raw_iv))
+    return valid_rows, skipped
+
+
+def filter_inactive_national_masters(rows: List[tuple], col_indices: Dict[str, int]) -> Tuple[List[tuple], int]:
+    """
+    Pre-filters national-network coverage points (IsVendor=1) whose national networks have ZERO
+    distributor rows (IsVendor=0) in the current input file.
+    If the input file contains even ONE distributor row of a national network, all coverage points
+    of that network are automatically kept.
+    """
+    iv_idx = col_indices['IsVendor']
+    dist_idx = col_indices['Дистрибьютор']
+    active_distributors = set()
+    for row in rows:
+        if str(row[iv_idx]).strip() == '0':
+            d = str(row[dist_idx]).strip() if row[dist_idx] is not None else ""
+            if d:
+                active_distributors.add(d)
+
+    kept: List[tuple] = []
+    skipped_cnt = 0
+    for row in rows:
+        if str(row[iv_idx]).strip() == '1':
+            d_raw = str(row[dist_idx]).strip() if row[dist_idx] is not None else ""
+            allowed = {x.strip() for x in d_raw.split(';') if x.strip()}
+            if (allowed & NATIONAL_NETWORKS) and not (allowed & active_distributors):
+                skipped_cnt += 1
+                continue
+        kept.append(row)
+    return kept, skipped_cnt
 
 
 def is_subsequence_abbreviation(abbr: str, word: str) -> bool:
@@ -111,6 +195,9 @@ class OutletRecord:
         'raw_row',
         'id',
         'name',
+        'legal_name',
+        'clean_legal',
+        'legal_fio_key',
         'address',
         'is_vendor',
         'distributor',
@@ -118,17 +205,22 @@ class OutletRecord:
         'base_house',
         'full_house',
         'city',
+        'settlements',
         'street_tokens',
         'store_code',
+        'leading_id',
         'clean_name',
         'blocking_keys',
         'is_national',
+        'is_national_master',
         'globus_code',
         'is_globus_short',
         'dm_format',
         'km',
         'allowed_distributors',
         'fio_key',
+        'fio_tokens',
+        'market_units',
     )
 
     def __init__(self, index: int, raw_row: tuple, col_indices: Dict[str, int]):
@@ -138,13 +230,21 @@ class OutletRecord:
         self.id = str(raw_row[col_indices['id']]).strip()
         self.name = str(raw_row[col_indices['Name']]).strip()
         self.address = str(raw_row[col_indices['AccountingSystemAddress']]).strip()
-        
+
         vendor_val = str(raw_row[col_indices['IsVendor']]).strip()
         self.is_vendor = 1 if vendor_val == '1' else 0
 
         self.distributor = str(raw_row[col_indices['Дистрибьютор']]).strip()
         self.is_national = self.distributor in NATIONAL_NETWORKS
         self.allowed_distributors = {d.strip() for d in self.distributor.split(';') if d.strip()}
+        self.is_national_master = bool(self.is_vendor and (self.allowed_distributors & NATIONAL_NETWORKS))
+
+        legal_col_idx = col_indices.get('Юридическое название')
+        if legal_col_idx is not None and legal_col_idx < len(raw_row):
+            lv = raw_row[legal_col_idx]
+            self.legal_name = str(lv).strip() if (lv is not None and str(lv).strip() != 'None') else ""
+        else:
+            self.legal_name = ""
 
         if 'Подсеть' in col_indices:
             sub_val = raw_row[col_indices['Подсеть']]
@@ -153,10 +253,11 @@ class OutletRecord:
             self.subnetwork = ""
 
         # Pre-extracted features from primary address
-        base_h, full_h, city, street_tokens = extract_address_details(self.address)
+        base_h, full_h, city, street_tokens, settlements = extract_address_details_full(self.address)
         self.base_house = base_h
         self.full_house = full_h
         self.city = city
+        self.settlements = settlements
         self.street_tokens = street_tokens
 
         # Fallback to Street column if available and primary address was incomplete
@@ -171,9 +272,10 @@ class OutletRecord:
                         self.base_house = st_base
                         self.full_house = st_full
                 if not self.street_tokens or not self.city:
-                    _, _, st_city, st_tokens = extract_address_details(street_col)
+                    _, _, st_city, st_tokens, st_settlements = extract_address_details_full(street_col)
                     if not self.city and st_city:
                         self.city = st_city
+                        self.settlements.update(st_settlements)
                     if not self.street_tokens and st_tokens:
                         self.street_tokens = st_tokens
 
@@ -189,14 +291,53 @@ class OutletRecord:
             if self.is_vendor
             else (self.distributor in ALPHA_CODE_NETWORKS)
         )
-        self.store_code = extract_store_code(self.name, self.distributor, allow_alpha_code=allow_alpha)
-        has_national = self.is_national or (
-            self.is_vendor and bool(self.allowed_distributors & NATIONAL_NETWORKS)
+        has_national = self.is_national or self.is_national_master
+        self.store_code = extract_store_code(
+            self.name,
+            self.distributor,
+            allow_alpha_code=allow_alpha,
+            strict_regular=not has_national,
         )
+        self.leading_id = "" if has_national else extract_leading_accounting_id(self.name)
         self.clean_name = clean_store_name(self.name, strip_leading_id=not has_national)
         self.fio_key: Optional[Tuple[str, str]] = (
             None if has_national else extract_fio_surname_patronymic(self.name)
         )
+        self.fio_tokens = set() if has_national else extract_fio_tokens(self.name)
+        self.market_units = {} if has_national else extract_market_units(f"{self.name} {self.address}")
+
+        # Normalize Юридическое название and drop obvious self-distributor/generic/copied-signboard placeholders
+        self.clean_legal = ""
+        self.legal_fio_key: Optional[Tuple[str, str]] = None
+        if not has_national and self.legal_name:
+            cl = clean_store_name(self.legal_name, strip_leading_id=False)
+            norm_addr = normalize_text(self.address)
+            norm_leg = normalize_text(self.legal_name)
+            norm_name = normalize_text(self.name)
+            cand_fio = extract_fio_surname_patronymic(self.legal_name)
+            is_copied_signboard = (
+                norm_leg == norm_name
+                and cand_fio is None
+                and not _LEGAL_MARKER_RE.search(norm_leg)
+            )
+            if cl and cl not in _GENERIC_LEGAL_PLACEHOLDERS and norm_leg != norm_addr and not is_copied_signboard:
+                is_self_dist = False
+                if not self.is_vendor and self.distributor:
+                    cdist = clean_store_name(self.distributor, strip_leading_id=False)
+                    if cdist:
+                        dist_words = {w for w in cdist.split() if len(w) >= 3}
+                        leg_words = {w for w in cl.split() if len(w) >= 3}
+                        name_words = {w for w in self.clean_name.split() if len(w) >= 3}
+                        if cl == cdist or (
+                            dist_words and leg_words
+                            and (dist_words <= leg_words or leg_words <= dist_words or (dist_words & leg_words))
+                            and not (name_words & dist_words)
+                            and fuzz.token_set_ratio(cl, cdist) >= 80
+                        ):
+                            is_self_dist = True
+                if not is_self_dist:
+                    self.clean_legal = cl
+                    self.legal_fio_key = cand_fio
         self.dm_format: str = ""
         if self.distributor == DETSKIY_MIR_DISTRIBUTOR:
             self.dm_format = extract_detskiy_mir_format(self.name)
@@ -306,6 +447,11 @@ class OutletRecord:
                 store_code=self.store_code,
                 km=self.km,
             ))
+            if self.leading_id:
+                for st in self.street_tokens[:2]:
+                    keys.append((f"{st}_lid_{self.leading_id}", "lid"))
+                if self.city:
+                    keys.append((f"{self.city.split()[0]}_lid_{self.leading_id}", "lid"))
             if len(self.clean_name.split()) >= 2:
                 for dist in NATIONAL_NETWORKS:
                     if dist in self.allowed_distributors:
@@ -322,6 +468,11 @@ class OutletRecord:
                 store_code=self.store_code,
                 km=self.km,
             )
+            if self.leading_id:
+                for st in self.street_tokens[:2]:
+                    keys.append((f"{st}_lid_{self.leading_id}", "lid"))
+                if self.city:
+                    keys.append((f"{self.city.split()[0]}_lid_{self.leading_id}", "lid"))
             if len([w for w in self.clean_name.split() if len(w) >= 2]) >= 2:
                 keys.append((f"name_{self.distributor}_{self.clean_name}", "name"))
             if _has_no_geography(self) and len(self.clean_name) >= 3:
@@ -466,15 +617,17 @@ def calculate_outlet_match_score(
     Calculates similarity between two outlets.
     Returns: (score, is_exact_match)
     """
-    # 00. NATIONAL NETWORKS COVERAGE SCOPING RULE:
-    # If one outlet is a national network and the other is a coverage point (IsVendor == 1):
-    # The coverage point MUST explicitly contain this national distributor in its semicolon-separated distributor list!
+    # 00. NATIONAL NETWORKS COVERAGE SCOPING RULE (symmetric):
+    # - A national network distributor (IsVendor == 0) only matches coverage points explicitly listing it.
+    # - A regular regional distributor must NOT match a purely national-network coverage point (e.g. Магнит / Перекресток / Детский мир).
     if outlet1.is_vendor != outlet2.is_vendor:
         vendor_pt = outlet1 if outlet1.is_vendor else outlet2
         distrib_pt = outlet2 if outlet1.is_vendor else outlet1
         if distrib_pt.distributor in NATIONAL_NETWORKS:
             if distrib_pt.distributor not in vendor_pt.allowed_distributors:
                 return 0.0, False
+        elif vendor_pt.is_national_master and distrib_pt.distributor not in vendor_pt.allowed_distributors:
+            return 0.0, False
     # 0a. GLOBUS HYPERMARKET RULE
     if (
         outlet1.distributor == GLOBUS_DISTRIBUTOR
@@ -642,27 +795,43 @@ def calculate_outlet_match_score(
 
         is_border_match = False
         if not city_overlap and city_fuzzy < 65:
-            # Check border agglomerations (Moscow / satellite cities, SPb / Leningrad Oblast)
-            for agg in BORDER_AGGLOMERATIONS:
-                if any(c in agg for c in c_set1) and any(c in agg for c in c_set2):
-                    if (outlet1.is_national or outlet2.is_national) and (
-                        (street_overlap and (has_num1 and has_num2 and outlet1.base_house == outlet2.base_house)) or
-                        (outlet1.km and outlet2.km and outlet1.km == outlet2.km)
-                    ):
-                        is_border_match = True
-                        city_overlap = True
-                        break
-            if not is_border_match:
-                return 0.0, False
+            # Parent city + subordinate settlement (e.g. 'г. Макеевка, пос. Угольщик' vs 'с. Угольщик',
+            # 'г. Енакиево, г. Юнокоммунаровск' vs 'г. Юнокоммунаровск', 'г. Мариуполь, пгт Сартана' vs 'пгт Сартана')
+            if (
+                has_num1 and has_num2 and outlet1.base_house == outlet2.base_house
+                and street_overlap
+                and ((c_set1 & outlet2.settlements) or (c_set2 & outlet1.settlements))
+            ):
+                city_overlap = True
+            else:
+                # Check border agglomerations (Moscow / satellite cities, SPb / Leningrad Oblast)
+                for agg in BORDER_AGGLOMERATIONS:
+                    if any(c in agg for c in c_set1) and any(c in agg for c in c_set2):
+                        if (outlet1.is_national or outlet2.is_national) and (
+                            (street_overlap and (has_num1 and has_num2 and outlet1.base_house == outlet2.base_house)) or
+                            (outlet1.km and outlet2.km and outlet1.km == outlet2.km)
+                        ):
+                            is_border_match = True
+                            city_overlap = True
+                            break
+                if not is_border_match:
+                    return 0.0, False
 
-    # 3. Store name and code checks
+    # 3. Store name, code, leading accounting ID, market unit, and legal-entity checks
     name1 = outlet1.clean_name
     name2 = outlet2.clean_name
+    is_national = outlet1.is_national or outlet2.is_national
 
     code_match = (
         bool(outlet1.store_code) and
         bool(outlet2.store_code) and
         (outlet1.store_code == outlet2.store_code)
+    )
+    leading_id_match = (
+        not is_national
+        and bool(outlet1.leading_id)
+        and bool(outlet2.leading_id)
+        and (outlet1.leading_id == outlet2.leading_id)
     )
 
     token_set = fuzz.token_set_ratio(name1, name2) if (name1 and name2) else 0.0
@@ -676,11 +845,6 @@ def calculate_outlet_match_score(
         name_score = token_sort
     else:
         name_score = max(token_set, token_sort)
-
-    if code_match:
-        score = 100.0
-    else:
-        score = name_score
 
     # Without store codes: if physical location is incomplete (missing house, missing street, or unverified city),
     # different-named stores cannot be assumed to be identical/similar. They require high name similarity (>= 90).
@@ -702,8 +866,242 @@ def calculate_outlet_match_score(
         (has_real_km and street_overlap and (has_real_house or has_real_city))
     )
 
+    # For regular distributors, short 1-2 char codes (e.g. №1, №2, №7) require at least matching city+street
+    # so generic numbers never merge across unrelated streets or cities.
+    if not is_national and code_match and len(outlet1.store_code) <= 2 and not is_complete_location:
+        if not (has_real_city and has_real_street):
+            code_match = False
+
+    # Market stall / warehouse / container unit conflict guard (e.g. 'Викалина 3 ряд 38 склад' vs 'ряд 3 склад 22')
+    if not is_national and outlet1.market_units and outlet2.market_units:
+        f1 = outlet1.fio_key or outlet1.legal_fio_key
+        f2 = outlet2.fio_key or outlet2.legal_fio_key
+        same_person = bool(f1 and f1 == f2)
+        if not same_person and not leading_id_match:
+            for u_type in outlet1.market_units.keys() & outlet2.market_units.keys():
+                if outlet1.market_units[u_type].isdisjoint(outlet2.market_units[u_type]):
+                    return 0.0, False
+
+    if code_match or leading_id_match:
+        score = 100.0
+    else:
+        score = name_score
+
     # 4. Determine whether it is an exact (identical) or similar match:
-    is_national = outlet1.is_national or outlet2.is_national
+    # Build address-word sets once for regular distributors (used for FIO, address-in-name, and legal checks)
+    addr_words = set()
+    city_words = set()
+    house_tokens = set()
+    rem1: List[str] = []
+    rem2: List[str] = []
+    addr_in_n1 = set()
+    addr_in_n2 = set()
+    legal_conflict = False
+    matched_via_legal = False
+
+    if not is_national:
+        for o in (outlet1, outlet2):
+            if o.city:
+                c_parts = [p for p in _FIO_SPLIT_RE.split(o.city) if p]
+                addr_words.update(c_parts)
+                city_words.update(c_parts)
+            for st in o.street_tokens:
+                addr_words.add(st)
+                if '_' in st:
+                    addr_words.update(st.split('_'))
+                elif '-' in st:
+                    addr_words.update(p for p in st.split('-') if p)
+            for dm in _DIST_ADDR_REGION_RE.finditer(o.address.lower().replace('ё', 'е')):
+                dw = dm.group(1) or dm.group(2)
+                if dw:
+                    addr_words.update(p for p in dw.split('-') if p)
+            if o.base_house and o.base_house != "б/н":
+                house_tokens.add(o.base_house)
+            if o.full_house and o.full_house != "б/н":
+                house_tokens.add(o.full_house)
+                house_tokens.update(_ALNUM_PART_RE.findall(o.full_house))
+
+        addr_stems = {stem_street_token(w) for w in addr_words if len(w) >= 3}
+
+        def _extract_corp_entity_words(raw_name: str) -> set:
+            rn = raw_name.lower().replace('ё', 'е')
+            words = set()
+            for cm in _CORP_NAME_RE.finditer(rn):
+                cw = cm.group(1) or cm.group(2)
+                if cw:
+                    for part in cw.split('-'):
+                        if len(part) >= 2 and part not in _ADDR_NAME_NOISE and part not in LEGAL_FORMS:
+                            words.add(part)
+            return words
+
+        corp_words_1 = _extract_corp_entity_words(outlet1.name)
+        corp_words_2 = _extract_corp_entity_words(outlet2.name)
+        shared_corp_words = corp_words_1 & corp_words_2
+
+        def _split_addr_tokens(clean_n: str) -> Tuple[List[str], set]:
+            kept, removed = [], set()
+            tokens = clean_n.split()
+            for idx, w in enumerate(tokens):
+                if w in shared_corp_words:
+                    kept.append(w)
+                elif (
+                    w in _ADDR_NAME_NOISE
+                    or w in addr_words
+                    or w in house_tokens
+                    or (len(w) >= 3 and stem_street_token(w) in addr_stems)
+                ):
+                    removed.add(w)
+                elif (
+                    idx == 0
+                    and 2 <= len(w) <= 4
+                    and w.isalpha()
+                    and any(ct.startswith(w) and len(ct) > len(w) for ct in city_words)
+                ):
+                    # Abbreviated leading city prefixes like 'вл' (владикавказ), 'моз' (моздок), 'мич' (мичурино)
+                    removed.add(w)
+                elif (w.isdigit() and len(w) == 6) or len(w) < 2:
+                    removed.add(w)
+                else:
+                    kept.append(w)
+            return kept, removed
+
+        rem1, addr_in_n1 = _split_addr_tokens(name1)
+        rem2, addr_in_n2 = _split_addr_tokens(name2)
+
+        # Effective legal entity comparison (using Юридическое название when available, falling back to explicit corp name)
+        eff_l1 = outlet1.clean_legal
+        eff_l2 = outlet2.clean_legal
+        if eff_l1 and not eff_l2 and corp_words_2:
+            eff_l2 = ' '.join(sorted(corp_words_2))
+        elif eff_l2 and not eff_l1 and corp_words_1:
+            eff_l1 = ' '.join(sorted(corp_words_1))
+        if eff_l1 and not eff_l2 and outlet2.fio_key:
+            eff_l2 = ' '.join(sorted(outlet2.fio_tokens))
+        elif eff_l2 and not eff_l1 and outlet1.fio_key:
+            eff_l1 = ' '.join(sorted(outlet1.fio_tokens))
+
+        if eff_l1 and eff_l2:
+            lf1 = outlet1.legal_fio_key or outlet1.fio_key
+            lf2 = outlet2.legal_fio_key or outlet2.fio_key
+            same_legal = bool(
+                lf1 and lf2 and (lf1[0] == lf2[0] or fuzz.ratio(lf1[0], lf2[0]) >= 84)
+            )
+            # Full FIO on one side vs abbreviated surname + initials/shop noise on the other (e.g. 'Павлова Н.С.' vs 'ИП Павлова Наталья Сергеевна')
+            if not same_legal and lf1 and not lf2:
+                same_legal = any(
+                    len(w) >= 3 and (normalize_surname(w) == lf1[0] or fuzz.ratio(normalize_surname(w), lf1[0]) >= 88)
+                    for w in eff_l2.split()
+                )
+            elif not same_legal and lf2 and not lf1:
+                same_legal = any(
+                    len(w) >= 3 and (normalize_surname(w) == lf2[0] or fuzz.ratio(normalize_surname(w), lf2[0]) >= 88)
+                    for w in eff_l1.split()
+                )
+            # LLC acronym / contraction match (e.g. 'МК' vs 'Мир косметики', 'РЦСУ' vs 'Региональный Центр Сервисных Услуг', 'Комцентр' vs 'Коммерческий центр')
+            if not same_legal and not (lf1 and lf2):
+                def _matches_acronym_or_contraction(short_w: str, word_lists: List[List[str]]) -> bool:
+                    for wl in word_lists:
+                        if len(wl) < 2:
+                            continue
+                        init = ''.join(w[0] for w in wl if w)
+                        joined = ''.join(wl)
+                        if short_w == init or (
+                            len(short_w) >= 5 and short_w[:3] == joined[:3] and is_subsequence_abbreviation(short_w, joined)
+                        ):
+                            return True
+                    return False
+
+                ew1, ew2 = eff_l1.split(), eff_l2.split()
+                if len(ew1) == 1 and _matches_acronym_or_contraction(ew1[0], [ew2, rem2]):
+                    same_legal = True
+                elif len(ew2) == 1 and _matches_acronym_or_contraction(ew2[0], [ew1, rem1]):
+                    same_legal = True
+            if not same_legal:
+                l_sim = fuzz.token_set_ratio(eff_l1, eff_l2)
+                if l_sim < 50:
+                    legal_conflict = True
+                elif lf1 and lf2:
+                    # Both legal names are full FIOs with distinct surnames (< 84% ratio) -> conflict even if patronymic matches
+                    legal_conflict = True
+
+        # Legal-entity recall boost at exact complete physical address (e.g. Name='Офис'/'Договор реализации'/'Транспортная 17а')
+        if not code_match and not leading_id_match and score < NAME_SIMILAR_THRESHOLD and is_complete_location and has_real_house and not legal_conflict:
+            l1 = outlet1.clean_legal
+            l2 = outlet2.clean_legal
+            n1_has_explicit_entity = bool(outlet1.fio_key or _EXPLICIT_ENTITY_MARKER_RE.search(outlet1.name.lower()))
+            n2_has_explicit_entity = bool(outlet2.fio_key or _EXPLICIT_ENTITY_MARKER_RE.search(outlet2.name.lower()))
+            rem1_str = ' '.join(rem1)
+            rem2_str = ' '.join(rem2)
+            rem1_non_gen = [w for w in rem1 if w not in _GENERIC_ENTITY_WORDS and not w.isdigit()]
+            rem2_non_gen = [w for w in rem2 if w not in _GENERIC_ENTITY_WORDS and not w.isdigit()]
+
+            best_leg_score = 0.0
+            # (a) Cross-match legal1 vs name2 / rem2 (e.g. 'Офис' [ООО Рассмед-сервис] vs 'Россмед-сервис ООО',
+            #     or 'Договор реализации' [ИП Лепихина Лариса Петровна] vs 'Лепихина Л.П. ИП Народный бульвар 101')
+            if l1 and name2 and (not n1_has_explicit_entity or not rem1 or (set(l1.split()) & set(name1.split()))):
+                if outlet1.legal_fio_key and outlet2.fio_key and outlet1.legal_fio_key == outlet2.fio_key:
+                    best_leg_score = 100.0
+                elif (
+                    outlet1.legal_fio_key and not outlet2.fio_key
+                    and len(rem2_non_gen) == 1 and len(rem2_non_gen[0]) >= 4
+                    and normalize_surname(rem2_non_gen[0]) == outlet1.legal_fio_key[0]
+                ):
+                    best_leg_score = 100.0
+                else:
+                    s_cross = fuzz.token_sort_ratio(l1, rem2_str) if rem2_str else 0.0
+                    s_full = fuzz.token_sort_ratio(l1, name2)
+                    best_leg_score = max(best_leg_score, s_cross, s_full)
+            # (b) Cross-match legal2 vs name1 / rem1
+            if l2 and name1 and (not n2_has_explicit_entity or not rem2 or (set(l2.split()) & set(name2.split()))):
+                if outlet2.legal_fio_key and outlet1.fio_key and outlet2.legal_fio_key == outlet1.fio_key:
+                    best_leg_score = 100.0
+                elif (
+                    outlet2.legal_fio_key and not outlet1.fio_key
+                    and len(rem1_non_gen) == 1 and len(rem1_non_gen[0]) >= 4
+                    and normalize_surname(rem1_non_gen[0]) == outlet2.legal_fio_key[0]
+                ):
+                    best_leg_score = 100.0
+                else:
+                    s_cross = fuzz.token_sort_ratio(l2, rem1_str) if rem1_str else 0.0
+                    s_full = fuzz.token_sort_ratio(l2, name1)
+                    best_leg_score = max(best_leg_score, s_cross, s_full)
+            # (c) Legal1 vs Legal2 when at least one Name actually reflects the legal entity and neither has a conflicting FIO/corp
+            if l1 and l2:
+                l1_toks = {w for w in l1.split() if len(w) >= 3}
+                l2_toks = {w for w in l2.split() if len(w) >= 3}
+                n1_matches_l1 = bool(l1_toks & set(name1.split())) or bool(outlet1.fio_key and outlet1.legal_fio_key and outlet1.fio_key[0] == outlet1.legal_fio_key[0])
+                n2_matches_l2 = bool(l2_toks & set(name2.split())) or bool(outlet2.fio_key and outlet2.legal_fio_key and outlet2.fio_key[0] == outlet2.legal_fio_key[0])
+                distinct_fio_in_names = bool(
+                    outlet1.fio_key and outlet2.fio_key
+                    and outlet1.fio_key[0] != outlet2.fio_key[0]
+                    and fuzz.ratio(outlet1.fio_key[0], outlet2.fio_key[0]) < 84
+                )
+                if (n1_matches_l1 or n2_matches_l2) and not distinct_fio_in_names:
+                    # Also ensure the non-matching side doesn't explicitly belong to a DIFFERENT legal entity in Name
+                    other_conflict = (
+                        (not n1_matches_l1 and n1_has_explicit_entity and not (l1_toks & set(name1.split())))
+                        or (not n2_matches_l2 and n2_has_explicit_entity and not (l2_toks & set(name2.split())))
+                    )
+                    if not other_conflict:
+                        if outlet1.legal_fio_key and outlet1.legal_fio_key == outlet2.legal_fio_key:
+                            best_leg_score = 100.0
+                        elif (
+                            outlet1.legal_fio_key and not outlet2.legal_fio_key
+                            and len(l2_toks) == 1 and normalize_surname(next(iter(l2_toks))) == outlet1.legal_fio_key[0]
+                        ) or (
+                            outlet2.legal_fio_key and not outlet1.legal_fio_key
+                            and len(l1_toks) == 1 and normalize_surname(next(iter(l1_toks))) == outlet2.legal_fio_key[0]
+                        ):
+                            best_leg_score = 100.0
+                        else:
+                            ls = fuzz.token_sort_ratio(l1, l2)
+                            if ls >= 90:
+                                best_leg_score = max(best_leg_score, ls)
+
+            if best_leg_score >= 85.0:
+                matched_via_legal = True
+                name_score = best_leg_score
+                score = best_leg_score
 
     # Family re-registration / missing-patronymic FIO match at exact same complete physical address + full house
     if not is_national and is_complete_location and has_real_house and house_match:
@@ -712,76 +1110,30 @@ def calculate_outlet_match_score(
         if _is_fio_missing_patronymic_match(outlet1, outlet2):
             return 100.0, True
 
-    if not code_match:
+    if not code_match and not leading_id_match:
         if not is_complete_location:
             if name_score < 90:
                 return 0.0, False
 
+        # Distinct-surname FIO guard: reject fuzzy collisions of different people sharing a patronymic
+        # (e.g. 'Кямалова Наталья Викторовна' vs 'Степанова Татьяна Викторовна') unless they share a real shop brand
+        if not is_national and not matched_via_legal and name_score >= NAME_SIMILAR_THRESHOLD:
+            if (
+                outlet1.fio_key is not None
+                and outlet2.fio_key is not None
+                and outlet1.fio_key[0] != outlet2.fio_key[0]
+                and fuzz.ratio(outlet1.fio_key[0], outlet2.fio_key[0]) < 84
+            ):
+                brand1 = [w for w in rem1 if w not in outlet1.fio_tokens and w not in _GENERIC_ENTITY_WORDS and not w.isdigit()]
+                brand2 = [w for w in rem2 if w not in outlet2.fio_tokens and w not in _GENERIC_ENTITY_WORDS and not w.isdigit()]
+                shared_brand = bool(set(brand1) & set(brand2)) or (
+                    bool(brand1) and bool(brand2) and fuzz.token_set_ratio(' '.join(brand1), ' '.join(brand2)) >= 75
+                )
+                if not shared_brand:
+                    return 0.0, False
+
         # Guard against different legal entities matching solely because both Name fields repeat the shared address
-        # (e.g. 'Чеботарев В.В. Алушта, ул Набережная, д. 6' vs 'ФУНТЪ ООО г Алушта, ул Набережная, д. 6, помещ. 5',
-        # or 'Гастроном ООО г. Нальчик' whose clean_name shrank to just city 'нальчик').
-        if not is_national and name_score >= NAME_SIMILAR_THRESHOLD:
-            addr_words = set()
-            for o in (outlet1, outlet2):
-                if o.city:
-                    addr_words.update(o.city.split())
-                for st in o.street_tokens:
-                    addr_words.add(st)
-                    if '_' in st:
-                        addr_words.update(st.split('_'))
-                for dm in re.finditer(
-                    r'\b([а-яa-z\-]{3,})\s+(?:р-н|р-он|район|района|обл|область|край|респ)\b|\b(?:р-н|р-он|район)\.?\s+([а-яa-z\-]{3,})',
-                    o.address.lower().replace('ё', 'е'),
-                ):
-                    dw = dm.group(1) or dm.group(2)
-                    if dw:
-                        addr_words.add(dw)
-            addr_stems = {stem_street_token(w) for w in addr_words if len(w) >= 3}
-            house_tokens = set()
-            for o in (outlet1, outlet2):
-                if o.base_house and o.base_house != "б/н":
-                    house_tokens.add(o.base_house)
-                if o.full_house and o.full_house != "б/н":
-                    house_tokens.add(o.full_house)
-                    house_tokens.update(re.findall(r'[0-9а-яa-z]+', o.full_house))
-
-            def _extract_corp_entity_words(raw_name: str) -> set:
-                rn = raw_name.lower().replace('ё', 'е')
-                words = set()
-                for cm in re.finditer(
-                    r'\b(?:ооо|зао|оао|пао|ао)[\s"\'«»„“”]+([а-яa-z0-9\-]{2,})\b'
-                    r'|\b([а-яa-z0-9\-]{2,})[\s"\'«»„“”]+(?:ооо|зао|оао|пао|ао)\b',
-                    rn,
-                ):
-                    cw = cm.group(1) or cm.group(2)
-                    if cw:
-                        for part in cw.split('-'):
-                            if len(part) >= 2 and part not in _ADDR_NAME_NOISE:
-                                words.add(part)
-                return words
-
-            shared_corp_words = _extract_corp_entity_words(outlet1.name) & _extract_corp_entity_words(outlet2.name)
-
-            def _split_addr_tokens(clean_n: str) -> Tuple[List[str], set]:
-                kept, removed = [], set()
-                for w in clean_n.split():
-                    if w in shared_corp_words:
-                        kept.append(w)
-                    elif (
-                        w in _ADDR_NAME_NOISE
-                        or w in addr_words
-                        or w in house_tokens
-                        or (len(w) >= 3 and stem_street_token(w) in addr_stems)
-                    ):
-                        removed.add(w)
-                    elif (w.isdigit() and len(w) == 6) or len(w) < 2:
-                        removed.add(w)
-                    else:
-                        kept.append(w)
-                return kept, removed
-
-            rem1, addr_in_n1 = _split_addr_tokens(name1)
-            rem2, addr_in_n2 = _split_addr_tokens(name2)
+        if not is_national and not matched_via_legal and name_score >= NAME_SIMILAR_THRESHOLD:
             # If one name was a subset of the other ONLY via shared address tokens (e.g. 'нальчик' in 'альфа плюс нальчик...'),
             # do not let token_set_ratio inflate score to 100%; fall back to token_sort_ratio.
             if (addr_in_n1 & addr_in_n2) and (not rem1 or not rem2) and (rem1 or rem2):
@@ -796,6 +1148,15 @@ def calculate_outlet_match_score(
                 if real_sim < 50:
                     return 0.0, False
 
+    # Legal-entity conflict handling (P2):
+    # - If Names matched only via address/generic words (no shared non-generic signboard) and legal entities conflict -> reject
+    # - If Names share a real signboard (e.g. 'Вл Гастроном Халва', 'Нальчик Марсель', 'Малинка №584') -> downgrade Одинаковая -> Похожая
+    if not is_national and legal_conflict and not matched_via_legal:
+        real_brand1 = [w for w in rem1 if w not in _GENERIC_ENTITY_WORDS and not w.isdigit()]
+        real_brand2 = [w for w in rem2 if w not in _GENERIC_ENTITY_WORDS and not w.isdigit()]
+        if not code_match and not leading_id_match and (not real_brand1 or not real_brand2):
+            return 0.0, False
+
     if is_national:
         # If physical location is incomplete (e.g. missing street or house),
         # even with identical/high name similarity, mark as "Похожая" (STATUS_SIMILAR, 75.0%)
@@ -805,23 +1166,68 @@ def calculate_outlet_match_score(
         is_exact = (code_match or name_score >= 90)
     else:
         # For regular distributors:
-        if not is_complete_location and not code_match:
+        if not is_complete_location and not code_match and not leading_id_match:
             return 75.0, False
-        # Even if store code matches, if the legal entity / brand name differs
-        # (e.g. "Люкс" vs "Перминов В.В ИП"), it must be marked as "Похожая".
-        # Exact match requires name similarity >= 95 and same full house.
-        is_exact = (name_score >= NAME_EXACT_THRESHOLD) and house_match
+        # Exact match requires name similarity >= 95, same full house, and no legal-entity conflict.
+        is_exact = (name_score >= NAME_EXACT_THRESHOLD) and house_match and not legal_conflict
+        if matched_via_legal and is_exact:
+            # Cross-legal match with exact legal/FIO match and exact full house can be IDENTICAL only if names don't conflict
+            if rem1 and rem2 and fuzz.token_set_ratio(' '.join(rem1), ' '.join(rem2)) < 50:
+                is_exact = False
 
     # Ensure Similarity % stays strictly below NAME_EXACT_THRESHOLD whenever status is "Похожая"
     if not is_exact and score >= NAME_EXACT_THRESHOLD:
-        if not house_match:
+        if not house_match or legal_conflict:
             score = min(score, 85.0)
-        elif code_match:
+        elif code_match or leading_id_match:
             score = max(min(name_score, 90.0), 75.0)
         else:
             score = min(score, 90.0)
 
     return score, is_exact
+
+
+def _has_hard_conflict(o1: OutletRecord, o2: OutletRecord) -> bool:
+    """
+    Returns True if two non-national outlets have any hard geographic, code, market-unit,
+    or surname/legal-entity conflict that forbids placing them in the same group.
+    """
+    if o1.is_national or o2.is_national or o1.is_national_master or o2.is_national_master:
+        return True
+    if o1.store_code and o2.store_code and o1.store_code != o2.store_code:
+        return True
+    if o1.km and o2.km and o1.km != o2.km:
+        return True
+    has_num1 = bool(o1.base_house and o1.base_house != "б/н")
+    has_num2 = bool(o2.base_house and o2.base_house != "б/н")
+    if not (has_num1 and has_num2 and o1.base_house == o2.base_house):
+        return True
+    house_conflict, _ = _analyze_house_match(o1.full_house, o2.full_house)
+    if house_conflict:
+        return True
+    s_set1 = set(o1.street_tokens)
+    s_set2 = set(o2.street_tokens)
+    s_stem1 = {stem_street_token(s) for s in o1.street_tokens}
+    s_stem2 = {stem_street_token(s) for s in o2.street_tokens}
+    if not (s_set1 and s_set2 and ((s_set1 & s_set2) or (s_stem1 & s_stem2))):
+        return True
+    if o1.city and o2.city:
+        c1, c2 = set(o1.city.split()), set(o2.city.split())
+        if not (c1 & c2) and fuzz.token_sort_ratio(o1.city, o2.city) < 65:
+            if not ((c1 & o2.settlements) or (c2 & o1.settlements)):
+                return True
+    if o1.market_units and o2.market_units:
+        f1 = o1.fio_key or o1.legal_fio_key
+        f2 = o2.fio_key or o2.legal_fio_key
+        if not (f1 and f1 == f2):
+            for u_type in o1.market_units.keys() & o2.market_units.keys():
+                if o1.market_units[u_type].isdisjoint(o2.market_units[u_type]):
+                    return True
+    f1 = o1.fio_key or o1.legal_fio_key
+    f2 = o2.fio_key or o2.legal_fio_key
+    if f1 and f2 and f1[0] != f2[0] and fuzz.ratio(f1[0], f2[0]) < 84:
+        return True
+    return False
 
 
 class OutletsDeduplicator:
@@ -837,6 +1243,28 @@ class OutletsDeduplicator:
                 self.master_records.append(r)
             else:
                 self.distrib_records.append(r)
+
+        # Auto-detect umbrella/placeholder Юридическое название per distributor
+        # (e.g. 'ООО "МАК-ИНВЕСТ"' on ДИСТРИБЬЮТОР ООО or 'ООО "РЕЗЕРВ"' on СИРИУС used across unrelated IPs/LLCs)
+        dist_legal_rows: Dict[Tuple[str, str], List[OutletRecord]] = defaultdict(list)
+        for d in self.distrib_records:
+            if d.clean_legal and not d.is_national:
+                dist_legal_rows[(d.distributor, d.clean_legal)].append(d)
+
+        for (dist, cl), recs in dist_legal_rows.items():
+            if len(recs) < 5:
+                continue
+            cl_words = {w for w in cl.split() if len(w) >= 3}
+            disagree_entity_cnt = 0
+            for d in recs:
+                n_words = set(d.clean_name.split())
+                has_other_entity = bool(d.fio_key or _EXPLICIT_ENTITY_MARKER_RE.search(d.name.lower()))
+                if has_other_entity and not (cl_words & n_words):
+                    disagree_entity_cnt += 1
+            if disagree_entity_cnt / len(recs) >= 0.6:
+                for d in recs:
+                    d.clean_legal = ""
+                    d.legal_fio_key = None
 
     def run(self, include_similarity: bool = False) -> List[Tuple[Any, ...]]:
         """
@@ -880,6 +1308,48 @@ class OutletsDeduplicator:
                 master_matches[best_master_idx].append((d_rec, best_status, best_score))
             else:
                 unmatched_distrib.append(d_rec)
+
+        # Step 2b: Attach exact regular distributor twins to their matched master group
+        # (e.g. truncated Name with cleared umbrella legal 'МАК-ИНВЕСТ' whose identical twin matched a master via real Legal)
+        if master_matches and unmatched_distrib:
+            matched_d_index: Dict[Tuple[str, str], List[Tuple[int, OutletRecord, str]]] = defaultdict(list)
+            for m_idx, d_list in master_matches.items():
+                m_rec = self.master_records[m_idx]
+                if m_rec.is_national_master:
+                    continue
+                for d_rec, d_status, _ in d_list:
+                    if d_rec.is_national:
+                        continue
+                    for key in d_rec.blocking_keys:
+                        if key[1] not in ("name", "empty"):
+                            matched_d_index[key].append((m_idx, d_rec, d_status))
+
+            still_unmatched: List[OutletRecord] = []
+            for u_rec in unmatched_distrib:
+                if u_rec.is_national:
+                    still_unmatched.append(u_rec)
+                    continue
+                attached_m_idx: Optional[int] = None
+                attached_score = 0.0
+                seen_m = set()
+                for key in u_rec.blocking_keys:
+                    if key[1] in ("name", "empty") or key not in matched_d_index:
+                        continue
+                    for m_idx, d_rec, _ in matched_d_index[key]:
+                        if m_idx in seen_m:
+                            continue
+                        sc, is_ex = calculate_outlet_match_score(u_rec, d_rec)
+                        if is_ex and sc >= NAME_EXACT_THRESHOLD and sc > attached_score:
+                            m_rec = self.master_records[m_idx]
+                            if not _has_hard_conflict(u_rec, m_rec):
+                                seen_m.add(m_idx)
+                                attached_m_idx = m_idx
+                                attached_score = sc
+                if attached_m_idx is not None:
+                    master_matches[attached_m_idx].append((u_rec, STATUS_SIMILAR, 90.0))
+                else:
+                    still_unmatched.append(u_rec)
+            unmatched_distrib = still_unmatched
 
         # Step 3: Match remaining distributor records among themselves
         # Disable name-only blocking key for multi-location regular (distributor, clean_name) pairs
@@ -976,6 +1446,25 @@ class OutletsDeduplicator:
                     visited_dist_indices.add(cand_idx)
                     cand_status = STATUS_IDENTICAL if is_exact else STATUS_SIMILAR
                     matched_cands.append((cand_rec, cand_status, score))
+
+            # Single-hop exact-twin attachment inside regular distributor groups
+            if matched_cands and not d_rec.is_national:
+                twin_cands: List[Tuple[OutletRecord, str, float]] = []
+                for mc_rec, _, _ in matched_cands:
+                    for key in mc_rec.blocking_keys:
+                        if key[1] in ("name", "empty") or key not in dist_index:
+                            continue
+                        for t_idx in dist_index[key]:
+                            if t_idx in visited_dist_indices:
+                                continue
+                            t_rec = unmatched_distrib[t_idx]
+                            if t_rec.is_national:
+                                continue
+                            t_sc, t_ex = calculate_outlet_match_score(mc_rec, t_rec)
+                            if t_ex and t_sc >= NAME_EXACT_THRESHOLD and not _has_hard_conflict(d_rec, t_rec):
+                                visited_dist_indices.add(t_idx)
+                                twin_cands.append((t_rec, STATUS_SIMILAR, 90.0))
+                matched_cands.extend(twin_cands)
 
             if matched_cands:
                 has_ident = any(s == STATUS_IDENTICAL for _, s, _ in matched_cands)

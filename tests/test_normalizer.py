@@ -357,6 +357,52 @@ def test_street_abbr_boulevard_prospekt_fallback_multidigit_house_and_parens():
     ) == ("5", "5", "медведево", ["центральная"])
 
 
+def test_p0_p1_city_digit_bug_house_tails_store_codes_and_market_units():
+    from normalizer import extract_leading_accounting_id, extract_market_units
+
+    # 1. P0: 'д. 2А'/'д. 6А'/'61 "А"' must NEVER hijack city extraction
+    assert extract_address_details('309607, Белгородская обл, Новооскольский р-н, Ольховатка с, ул.Привольная,д.2А,маг.Приволье') == ("2", "2а", "ольховатка", ["привольная"])
+    assert extract_address_details('425230, Республика Марий Эл, р-н Медведевский, д Яныкайсола, ул Центральная, д. 6А магазин магазин "') == ("6", "6а", "яныкайсола", ["центральная"])
+    assert extract_address_details(', ,385008,Адыгея Респ,,Майкоп г,,Чкалова ул,61 "А",,') == ("61", "61а", "майкоп", ["чкалова"])
+    assert extract_address_details('601271, Владимирская область, р-н Суздальский, п Садовый, ул Центральная, д. 2б') == ("2", "2б", "садовый", ["центральная"])
+    assert extract_address_details('354200, Краснодарский край, Сочи г, Спортивная (Лазаревский р-н) ул, дом 21') == ("21", "21", "сочи", ["спортивная"])
+
+    # 2. P1 Recall: house parsing edge cases (glued IDs, double slash, з/у, RTT tails, CSV apt tail, comma litera, 'Дом 22 д 22', phones)
+    assert extract_house_components('286211, ДНР, г. Шахтерск, мкр. Журавлевка, д. 15_41931') == ("15", "15")
+    assert extract_house_components('г.Москва, ул.Волхонка, д.7//6') == ("7", "7/6")
+    assert extract_house_components('610035, Кировская область, г Киров, ул Щорса, з/у 95') == ("95", "95")
+    assert extract_house_components('Обл р-н. Волновахский г. Волноваха ул. Украинская (бывш.Советская) 36 РТТ маг. "10"') == ("36", "36")
+    assert extract_house_components('г. Горловка Просп. Победы 102 РТТ "Аверс №6"') == ("102", "102")
+    assert extract_house_components('г. Макеевка мр-н. Зеленый 64 г РТТ Магазин (Остановочный комплекс)') == ("64", "64г")
+    assert extract_house_components(',242700,Брянская обл,,Жуковка г,,Лесная ул,4,,52') == ("4", "4")
+    assert extract_house_components(', ,,Краснодарский край,Новокубанский р-н,,Прочноокопская ст-ца,Молодежная ул,16,,1') == ("16", "16")
+    assert extract_house_components('Н. Санчелеево, ул. Чапаева, 74, а, м-н "Продукты"') == ("74", "74а")
+    assert extract_house_components('Россия, Саха /Якутия/ Респ, Якутск г, Пушкина ул, Дом 22 д 22') == ("22", "22")
+    bh_ph, _ = extract_house_components('Респ Дагестан г. Махачкала 5КМ 1 ряд 1 отсек 89640067595 Гусейнов Руслан')
+    assert bh_ph != "89640067595"
+
+    # 3. P0 Store code cleanup for regular distributors & clean_store_name INN/TD
+    assert extract_store_code('ИП Мишаков Алексей Викторович 100% п/о', strict_regular=True) == ""
+    assert extract_store_code('Федотов Сергей Васильевич (дог№7/69/13)-г.Кяхта', strict_regular=True) == ""
+    assert extract_store_code('Башкирская Гастроном №1', strict_regular=True) == ""
+    assert extract_store_code('Магазин "Оптовик №1" Нахимова 11', strict_regular=True) == ""
+    assert extract_store_code('Рынок №2 сектор В Магазин 31 Рамазанова', strict_regular=True) == "31"
+    assert extract_store_code('Рынок № 2 централь ряд №42 Рабият', strict_regular=True) == "42"
+    assert extract_store_code('31305.маг. Домик Спринчук Е.И. ФЛ', strict_regular=True) == ""
+    assert extract_leading_accounting_id('31305.маг. Домик Спринчук Е.И. ФЛ') == "31305"
+    assert extract_store_code('ИП Губанов Р.Ю./128 Новокуйбышевск 3', strict_regular=True) == "128"
+    assert extract_store_code('Мордовия Респ, Кемля с, Советская ул, дом № 52а', strict_regular=True) == ""
+    assert extract_store_code('Арушанян Н.В. ИП г. Краснодар, ул. Уральская, д. 116', strict_regular=True) == ""
+    assert clean_store_name('ООО "Вега" ИНН 4345135077') == "вега"
+    assert clean_store_name('Торговый Дом Ригус') == "ригус"
+
+    # 4. P1 Market unit extraction
+    assert extract_market_units('Вл Викалина 3 ряд 38 склад (Азиева)') == {'ряд': {'3'}, 'склад': {'38'}}
+    assert extract_market_units('ТОМАЕВ АСЛАН викалина ряд 3 склад 22') == {'ряд': {'3'}, 'склад': {'22'}}
+    assert extract_market_units('конт 13-16') == {'контейнер': {'13', '14', '15', '16'}}
+
+
+
 
 
 

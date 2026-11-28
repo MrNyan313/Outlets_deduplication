@@ -11,7 +11,12 @@ from config import (
     INCLUDE_SIMILARITY_PERCENT,
 )
 from excel_handler import find_input_excel_file, read_excel_data, write_excel_results
-from deduplicator import OutletRecord, OutletsDeduplicator
+from deduplicator import (
+    OutletRecord,
+    OutletsDeduplicator,
+    filter_valid_rows,
+    filter_inactive_national_masters,
+)
 
 
 def main():
@@ -60,6 +65,13 @@ def main():
     # 3. Preprocessing and Deduplication
     print("\n[3/4] Нормализация адресов и дедупликация...")
     t0 = time.time()
+    rows, skipped_bad = filter_valid_rows(rows, col_indices)
+    if skipped_bad:
+        preview = ", ".join(f"id={rid} (IsVendor={iv!r})" for rid, iv in skipped_bad[:10])
+        print(f" [ВНИМАНИЕ] Отфильтровано битых строк с некорректным IsVendor: {len(skipped_bad)} ({preview})")
+    rows, skipped_nat = filter_inactive_national_masters(rows, col_indices)
+    if skipped_nat:
+        print(f" -> Пропущено неактивных строк покрытия федеральных сетей (отсутствуют среди IsVendor=0): {skipped_nat:,}")
     records = [OutletRecord(i, r, col_indices) for i, r in enumerate(rows)]
     prep_time = time.time() - t0
     print(f" -> Подготовка и нормализация {len(records):,} записей: {prep_time:.2f} сек.")
