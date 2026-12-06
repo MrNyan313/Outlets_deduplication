@@ -320,6 +320,9 @@ _SETTLEMENT_PATS = [
     re.compile(r'(?<![/\\])\b(?:г|п|с|д|х|ст|ст-ца)\s+([а-яa-z0-9\-]+)'),
     re.compile(r'\b([а-яa-z0-9\-]+)\s+(?:г|п|с|д|пгт|рп|гп|сп|аул|ст-ца)\b(?![/\\]|\.\s*[а-яa-z]|\.?[\s]*(?:№\s*)?\d)'),
 ]
+# Lowercase-only 'а.' (аул) matched on raw address so uppercase person initials ('А.Миттова', 'А.Невского') never trigger
+_AUL_SHORT_ORIG_RE = re.compile(r'(?:^|[,;]\s*)а\.\s*([А-ЯЁа-яё][А-ЯЁа-яё0-9\-]+)')
+_CITY_HYPHEN_WORD_RE = re.compile(r'[а-яa-z0-9]+(?:-[а-яa-z0-9]+)*')
 _SETTLEMENT_POSTFIX_BEFORE_RE = re.compile(
     rf'\b(?:{STREET_TYPES}|р-н|р-он|район|района|обл|область|области|край|края|респ|республика|республики|округ|округа)\.?\s*$'
 )
@@ -332,9 +335,13 @@ _ADMIN_REGION_PATS = [
     re.compile(r'\b(?:обл|область|области|край|края|респ|республика|республики|р-н|район|района|округ|округа|ао|с/п|с/с|с/о|г/п)\.?\s*([а-яa-z0-9\-]+)'),
 ]
 _PART_SKIP_RE = re.compile(rf'\b(?:{STREET_TYPES}|дом|д|зд|здание|стр|корп|кв|рынок)\b')
+_PART_STREET_TYPE_RE = re.compile(rf'\b(?:{STREET_TYPES})\b')
+_PART_HOUSE_ONLY_RE = re.compile(r'\b(?:дом|д|зд|здание|стр|корп|кв)\b')
 _PART_ADMIN_RE = re.compile(
-    r'\b(?:обл|област[ьи]|кра[йя]|респ|республик[аи]|р-н|р-он|район\w*|округ\w*|ао|россия|рф)\b'
+    r'\b(?:обл|област[ьи]|кра[йя]|респ|республик[аи]|р-н|р-он|район\w*|округ\w*|ао|россия|рф|м\.?\s*о\.?)\b'
+    r'|(?<![а-яa-z])пл?[/\\]р\.?(?![а-яa-z])'
 )
+_PART_DISTRICT_ADJ_RE = re.compile(r'(?:ский|цкий|ской|цкой)$')
 
 _STREET_PATTERNS_RE = [re.compile(p) for p in STREET_PATTERNS]
 _STREET_CAND_SPLIT_RE = re.compile(
@@ -807,9 +814,12 @@ def extract_store_code(
     # Disabled for regular distributors so house numbers ('д. 116', 'Гагарина 114', 'Винника 35Д') are never mistaken for codes;
     # for regular distributors, still capture explicit uppercase brand/dock codes like 'ГИП50' / 'ГИП60'.
     if not strict_regular:
+        is_auchan = ('ашан' in t_clean.lower()) or ('ашан' in str(distributor).lower())
         for m_code in _SC_MIXED_RE.finditer(t_clean):
             raw_code = m_code.group(1)
             if any(c.isdigit() for c in raw_code):
+                if is_auchan and raw_code.isdigit() and len(raw_code) == 4 and 1990 <= int(raw_code) <= 2039:
+                    continue
                 return _format_store_code(raw_code, distributor)
     else:
         for m_bn in _SC_BRAND_NUM_RE.finditer(t_clean):
@@ -1110,12 +1120,31 @@ def extract_address_details_full(raw_addr: str) -> Tuple[str, str, str, List[str
                     continue
             if w not in {'ул', 'улица', 'дом', 'стр', 'корп', 'кв', 'пом', 'обл', 'область', 'край', 'район', 'рн', 'р-н'}:
                 settlement_words.add(w)
+                if '-' in w:
+                    settlement_words.update(w.split('-'))
                 if w not in ADDRESS_STOP_WORDS:
                     detected_settlements.add(w)
                     if pat_idx < 3:
                         prefix_candidates.append((m.start(), pat_idx, w))
                     else:
                         postfix_candidates.append((m.start(), pat_idx, w))
+
+    # Case-sensitive lowercase 'а.' (аул) check on raw address so 'А.Невского ул' / 'А.Миттова б-р' never trigger
+    raw_addr_str = str(raw_addr or "")
+    for m_aul in _AUL_SHORT_ORIG_RE.finditer(raw_addr_str):
+        w = m_aul.group(1).strip().lower().replace('ё', 'е')
+        if len(w) < 2 or w[0].isdigit():
+            continue
+        after_raw = raw_addr_str[m_aul.end():min(len(raw_addr_str), m_aul.end() + 30)].lower().replace('ё', 'е')
+        if _SETTLEMENT_AFTER_RE.search(after_raw):
+            continue
+        if w not in {'ул', 'улица', 'дом', 'стр', 'корп', 'кв', 'пом', 'обл', 'область', 'край', 'район', 'рн', 'р-н'}:
+            settlement_words.add(w)
+            if '-' in w:
+                settlement_words.update(w.split('-'))
+            if w not in ADDRESS_STOP_WORDS:
+                detected_settlements.add(w)
+                prefix_candidates.append((m_aul.start(), 1, w))
     if not city:
         if prefix_candidates:
             prefix_candidates.sort()
@@ -1146,19 +1175,53 @@ def extract_address_details_full(raw_addr: str) -> Tuple[str, str, str, List[str
                 if not city:
                     city = ' '.join(c_words)
 
-    # Fallback for '<Region>, <City>, <Street>, <House>' without explicit 'г.' marker
-    # (e.g. 'Московская обл., Климовск, Симферопольская улица, 11')
+    # Fallback for '<Region>, <City>, <Street>, <House>' without explicit 'г.' marker:
+    # Case A: explicit street type follows (e.g. 'Московская обл., Климовск, Симферопольская улица, 11',
+    #         'Сахалинская область, Южно-Сахалинск, Ново-Александровск, ул. Советская 137',
+    #         'Алтай Респ, Усть-Канский, Усть-Кан, ул. Октябрьская') -> walk forward after last admin part,
+    #         skipping leading district adjectives ('Усть-Канский', 'Томский') ONLY when another settlement follows.
+    # Case B: no explicit street type, but <Region>, [<District>,] <City>, <Street>, <д./дом> has >= 2 parts between
+    #         region and house (e.g. 'Московская обл., Жуковский, Баженова, д.2 а'); the last part before <д.> is
+    #         always the street and is excluded from city candidates.
     if not city and len(parts) >= 3:
-        for idx_p, part in enumerate(parts[:-1]):
-            if idx_p == 0 or _PART_SKIP_RE.search(part) or _PART_ADMIN_RE.search(part) or any(ch.isdigit() for ch in part):
-                continue
-            words = _ALNUM_WORD_RE.findall(part)
-            c_words = [w for w in words if len(w) >= 3 and w not in ADDRESS_STOP_WORDS and not w[0].isdigit()]
-            if 1 <= len(c_words) <= 2 and any(_PART_SKIP_RE.search(p2) for p2 in parts[idx_p + 1:]):
-                city = ' '.join(c_words)
-                settlement_words.update(c_words)
-                detected_settlements.update(c_words)
-                break
+        admin_idxs = [i for i, p in enumerate(parts) if _PART_ADMIN_RE.search(p)]
+        if admin_idxs:
+            street_idxs = [i for i, p in enumerate(parts) if _PART_STREET_TYPE_RE.search(p)]
+            cand_list: List[List[str]] = []
+            if street_idxs and street_idxs[0] > admin_idxs[0]:
+                st_i = street_idxs[0]
+                start_i = max(i for i in admin_idxs if i < st_i) + 1
+                for j in range(start_i, st_i):
+                    pj = parts[j]
+                    if _PART_SKIP_RE.search(pj) or _PART_ADMIN_RE.search(pj) or any(ch.isdigit() for ch in pj):
+                        continue
+                    w_j = [w for w in _CITY_HYPHEN_WORD_RE.findall(pj) if len(w) >= 3 and w not in ADDRESS_STOP_WORDS and not w[0].isdigit()]
+                    if 1 <= len(w_j) <= 2:
+                        cand_list.append(w_j)
+            elif not street_idxs:
+                last_reg = admin_idxs[-1]
+                house_idxs = [i for i, p in enumerate(parts) if i > last_reg and _PART_HOUSE_ONLY_RE.search(p)]
+                if house_idxs and house_idxs[0] - last_reg >= 3:
+                    for j in range(last_reg + 1, house_idxs[0] - 1):
+                        pj = parts[j]
+                        if _PART_SKIP_RE.search(pj) or _PART_ADMIN_RE.search(pj) or any(ch.isdigit() for ch in pj):
+                            continue
+                        w_j = [w for w in _CITY_HYPHEN_WORD_RE.findall(pj) if len(w) >= 3 and w not in ADDRESS_STOP_WORDS and not w[0].isdigit()]
+                        if 1 <= len(w_j) <= 2:
+                            cand_list.append(w_j)
+            if cand_list:
+                chosen_words = cand_list[-1]
+                for idx_pos, w_j in enumerate(cand_list):
+                    if idx_pos < len(cand_list) - 1 and len(w_j) == 1 and _PART_DISTRICT_ADJ_RE.search(w_j[0]):
+                        continue
+                    chosen_words = w_j
+                    break
+                city = ' '.join(chosen_words)
+                settlement_words.update(chosen_words)
+                for w in chosen_words:
+                    if '-' in w:
+                        settlement_words.update(w.split('-'))
+                detected_settlements.update(chosen_words)
 
     # Extract clean street tokens using explicit street patterns on text without km
     # Inside explicit street patterns (e.g. 'ул. Московская'), region adjectives are valid street names

@@ -433,6 +433,21 @@ def test_all_outlets_p0_p1_p2_normalizer_fixes():
     assert extract_address_details('Адыгея Респ, Красногвардейский р-н, Хатукай аул, Комсомольская ул, дом 4А') == ('4', '4а', 'хатукай', ['комсомольская'])
     assert extract_address_details('363621, Северная Осетия - Алания Респ, Кировский р-н, Змейская ст-ца, Ленина ул, дом № 37') == ('37', '37', 'змейская', ['ленина'])
 
+    # v4 regression guards: Auchan 4-digit year, comma-city fallback never captures street/district, lowercase 'а.' aul only
+    assert extract_store_code('Ашан Краснодар 2007', 'АШАН ООО (take-off) с 01.04.2018') == ''
+    assert extract_address_details('Якутск, Чайковского, д. 16')[2] != 'чайковского'
+    assert extract_address_details('Ардон, Пролетарская, дом № 49ж')[2] != 'пролетарская'
+    assert extract_address_details('Кабардино-Балкарская Респ, Кафоевых, д. 67') == ('67', '67', '', ['кафоевых'])
+    assert extract_address_details('а. Кош-Хабль, Пилорамная, дом № 2') == ('2', '2', 'кош-хабль', ['пилорамная'])
+    assert extract_address_details('А.Невского ул, дом № 137б') == ('137', '137б', '', ['невского'])
+    assert extract_address_details('Чувашия, Чебоксары г, А.Миттова б-р, 20А') == ('20', '20а', 'чебоксары', ['миттова'])
+    assert extract_address_details('Россия, 634508, Томская обл, Томский, Кисловка, ул Строителей, дом 12') == ('12', '12', 'кисловка', ['строителей'])
+    assert extract_address_details('Россия, 649450, Алтай Респ, Усть-Канский, Усть-Кан, ул. Октябрьская, _,') == ('б/н', 'б/н', 'усть-кан', ['октябрьская'])
+    assert extract_address_details('Сахалинская область, Южно-Сахалинск, Ново-Александровск, ул. Советская 137') == ('137', '137', 'южно-сахалинск', ['советская'])
+    assert extract_address_details('140180, Московская обл., Жуковский, Баженова, д.2 а') == ('2', '2а', 'жуковский', ['баженова'])
+    assert extract_address_details('Московская обл., Климовск, Симферопольская улица, 11') == ('11', '11', 'климовск', ['симферопольская'])
+    assert extract_address_details('187320, Ленинградская обл., Шлиссельбург, 1 Мая, д. 8')[2] == 'шлиссельбург'
+
     # 2. P0: Metro city-trailing codes & Pyaterochka 4-letter ASCII alpha codes
     assert extract_store_code('МЕТРО Уфа 27') == '27'
     assert extract_store_code('МЕТРО Москва 18') == '18'

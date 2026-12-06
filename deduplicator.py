@@ -95,6 +95,10 @@ _DIST_ADDR_REGION_RE = re.compile(
 _ALNUM_PART_RE = re.compile(r'[0-9а-яa-z]+')
 _SHORT_CORP_RE = re.compile(r'\b(?:ооо|зао|оао|пао)\b')
 _FIO_SPLIT_RE = re.compile(r'[\s\-]+')
+_IP_INIT_SURNAME_RE = re.compile(
+    r'(?:^|[\s,.;("«])(?:(?:ип|флп|спд|фл)\s+)?([а-яё]{3,})\s+[а-яё](?:\.\s*|\s+)[а-яё](?:\.|(?=$|[\s,;.)"»]))',
+    re.IGNORECASE,
+)
 
 
 def filter_valid_rows(rows: List[tuple], col_indices: Dict[str, int]) -> Tuple[List[tuple], List[Tuple[str, str]]]:
@@ -599,6 +603,14 @@ class OutletRecord:
                     keys.append((f"{st}_lid_{self.leading_id}", "lid"))
                 if self.city:
                     keys.append((f"{self.city.split()[0]}_lid_{self.leading_id}", "lid"))
+            if not self.is_national_master and self.city and self.base_house and self.base_house != "б/н":
+                fio_sn = self.fio_key[0] if self.fio_key else (self.legal_fio_key[0] if self.legal_fio_key else "")
+                if not fio_sn:
+                    m_sn = _IP_INIT_SURNAME_RE.search(self.name)
+                    if m_sn and m_sn.group(1).lower() not in NON_SURNAME_WORDS:
+                        fio_sn = normalize_surname(m_sn.group(1))
+                if fio_sn:
+                    keys.append((f"city_{self.city.split()[0]}_fio_{fio_sn}", self.base_house))
             if len(self.clean_name.split()) >= 2:
                 for dist in NATIONAL_NETWORKS:
                     if dist in self.allowed_distributors:
@@ -620,6 +632,14 @@ class OutletRecord:
                     keys.append((f"{st}_lid_{self.leading_id}", "lid"))
                 if self.city:
                     keys.append((f"{self.city.split()[0]}_lid_{self.leading_id}", "lid"))
+            if self.city and self.base_house and self.base_house != "б/н":
+                fio_sn = self.fio_key[0] if self.fio_key else (self.legal_fio_key[0] if self.legal_fio_key else "")
+                if not fio_sn:
+                    m_sn = _IP_INIT_SURNAME_RE.search(self.name)
+                    if m_sn and m_sn.group(1).lower() not in NON_SURNAME_WORDS:
+                        fio_sn = normalize_surname(m_sn.group(1))
+                if fio_sn:
+                    keys.append((f"city_{self.city.split()[0]}_fio_{fio_sn}", self.base_house))
             if len([w for w in self.clean_name.split() if len(w) >= 2]) >= 2:
                 keys.append((f"name_{self.distributor}_{self.clean_name}", "name"))
             if _has_no_geography(self) and len(self.clean_name) >= 3:
@@ -771,8 +791,12 @@ def _has_code_network_region_conflict(
     """
     a1 = outlet1.address.lower().replace("ё", "е")
     a2 = outlet2.address.lower().replace("ё", "е")
-    if len(a1) < 18 or len(a2) < 18 or (code and (code.lower() in a1 or code.lower() in a2)):
+    if len(a1) < 18 or len(a2) < 18:
         return False
+    if code:
+        code_re = rf'(?<![0-9a-zа-я]){re.escape(code.lower())}(?![0-9a-zа-я])'
+        if re.search(code_re, a1) or re.search(code_re, a2):
+            return False
 
     c1 = set(outlet1.city.split()) if outlet1.city else set()
     c2 = set(outlet2.city.split()) if outlet2.city else set()
@@ -781,7 +805,7 @@ def _has_code_network_region_conflict(
     st1 = {stem_street_token(s) for s in s1 if stem_street_token(s)}
     st2 = {stem_street_token(s) for s in s2 if stem_street_token(s)}
 
-    def _cities_compatible(fuzzy_thresh: int) -> bool:
+    def _cities_compatible(fuzzy_thresh: int, allow_border_agg: bool = True) -> bool:
         if not (outlet1.city and outlet2.city):
             return False
         if (
@@ -794,9 +818,10 @@ def _has_code_network_region_conflict(
             or fuzz.token_sort_ratio(outlet1.city, outlet2.city) >= fuzzy_thresh
         ):
             return True
-        for agg in BORDER_AGGLOMERATIONS:
-            if any(c in agg for c in c1) and any(c in agg for c in c2):
-                return True
+        if allow_border_agg:
+            for agg in BORDER_AGGLOMERATIONS:
+                if any(c in agg for c in c1) and any(c in agg for c in c2):
+                    return True
         return False
 
     def _streets_compatible(fuzzy_thresh: int) -> bool:
@@ -808,8 +833,6 @@ def _has_code_network_region_conflict(
             or fuzz.token_sort_ratio(' '.join(s1), ' '.join(s2)) >= fuzzy_thresh
         ):
             return True
-        if any(len(st) >= 4 and st in a2 for st in st1) or any(len(st) >= 4 and st in a1 for st in st2):
-            return True
         return False
 
     # 1. Explicit cross-region conflict (all code-based networks + ТАНДЕР)
@@ -820,10 +843,19 @@ def _has_code_network_region_conflict(
             return False
         return True
 
-    # 2. Same-region / one-sided-region reused-code collision (ПЯТЁРОЧКА: e.g. Ногинск vs Климовск)
+    # 2. Same-region / one-sided-region reused-code collision (ПЯТЁРОЧКА: e.g. Ногинск vs Климовск,
+    #    and distinct border-agglomeration cities with incompatible streets + distinct house numbers)
     if allow_same_region_city_conflict and outlet1.city and outlet2.city and s1 and s2:
-        if not _cities_compatible(70) and not _streets_compatible(75):
-            return True
+        if not _streets_compatible(75):
+            if not _cities_compatible(70, allow_border_agg=True):
+                return True
+            h1 = outlet1.base_house
+            h2 = outlet2.base_house
+            if (
+                not _cities_compatible(70, allow_border_agg=False)
+                and h1 and h2 and h1 != "б/н" and h2 != "б/н" and h1 != h2
+            ):
+                return True
 
     return False
 
@@ -1138,7 +1170,11 @@ def calculate_outlet_match_score(
     if outlet1.city and outlet2.city:
         c_set1 = set(outlet1.city.split())
         c_set2 = set(outlet2.city.split())
-        city_overlap = bool(c_set1 & c_set2)
+        c1_flat = outlet1.city.replace('-', '').replace(' ', '')
+        c2_flat = outlet2.city.replace('-', '').replace(' ', '')
+        city_overlap = bool(c_set1 & c_set2) or (
+            len(c1_flat) >= 5 and (c1_flat == c2_flat or sorted(outlet1.city) == sorted(outlet2.city))
+        )
         city_fuzzy = fuzz.token_sort_ratio(outlet1.city, outlet2.city)
 
         is_border_match = False
@@ -1197,7 +1233,7 @@ def calculate_outlet_match_score(
     # Without store codes: if physical location is incomplete (missing house, missing street, or unverified city),
     # different-named stores cannot be assumed to be identical/similar. They require high name similarity (>= 90).
     has_real_house = bool(has_num1 and has_num2 and outlet1.base_house == outlet2.base_house)
-    has_real_street = bool((s_set1 and s_set2 and street_overlap) or (s_stem1 and s_stem2 and street_overlap))
+    has_real_street = bool(s_set1 and s_set2 and (street_overlap or street_fuzzy >= 85))
     has_real_city = bool(outlet1.city and outlet2.city and city_overlap)
     has_real_km = bool(outlet1.km and outlet2.km and outlet1.km == outlet2.km)
     addresses_identical = bool(

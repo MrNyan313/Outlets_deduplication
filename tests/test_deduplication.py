@@ -2284,6 +2284,81 @@ def test_audit_v3_pyaterochka_ssiv_tander_komandor_step2b_and_region_guard():
     assert len(res_bn) == 1 and res_bn[0][1] == STATUS_UNIQUE
 
 
+def test_audit_v4_auchan_year_comma_city_p5_moskovskaya_and_street_typo_blocking():
+    """
+    Audit v4 fixes:
+    1. Auchan 'Ашан Краснодар 2007' ignores 4-digit year '2007' -> matches '(021) KRASNODAR' via geo fallback.
+    2. Comma-city fallback preserves 'Россия, Томская обл, Томский, Кисловка' and 'Якутск, Чайковского, д. 16'
+       and 'Россия, Томская область, Томкс' (transposition typo).
+    3. Pyaterochka cross-region guard does NOT let 'Московская ул.' in Чувашия/Ростов match 'Московская обл.'
+       or 'Тульское ш.' match 'Тульская обл.'.
+    4. Street-typo blocking key (city + FIO surname + base_house) catches 1-letter street typos
+       ('Севастьянова' vs 'Севостьянова', 'Революционная' vs 'Революциоонная', 'Кафаевых' vs 'Кафоевых').
+    """
+    # 1. Auchan 2007 year ignored -> matches (021) KRASNODAR
+    au_m = make_row(1, "Ашан Краснодар 2007", "г. Краснодар, г. Краснодар, ул. Уральская, 79, Краснодарский край", 1,
+                    dist="АШАН ООО (take-off) с 01.04.2018; СПЛАТ ГЛОБАЛ", subnetwork="Ru_Ашан")
+    au_d = make_row(2, "(021) KRASNODAR", "Краснодарский край,гКраснодар,ул. Уральская, д. 79", 0,
+                    dist="АШАН ООО (take-off) с 01.04.2018", subnetwork="Ru_Ашан")
+    res_au = OutletsDeduplicator([OutletRecord(0, au_m, COL_INDICES), OutletRecord(1, au_d, COL_INDICES)]).run()
+    assert len(res_au) == 2 and res_au[0][0] == res_au[1][0]
+
+    # 2. Comma-city fallback regression checks
+    ka_m = make_row_legal(10, "ИП Калошин А.А.-Кисловка, ул. Строителей", "", "634508, Томская обл, Томский р-н, Кисловка д, Строителей ул, дом № 12", 1)
+    ka_d = make_row_legal(11, "Калошин Антон Алексеевич ИП", "ИП Калошин Антон Алексеевич", "Россия, 634508, Томская обл, Томский, Кисловка, ул Строителей, дом 12", 0)
+    res_ka = OutletsDeduplicator([OutletRecord(0, ka_m, COL_INDICES), OutletRecord(1, ka_d, COL_INDICES)]).run()
+    assert len(res_ka) == 2 and res_ka[0][0] == res_ka[1][0]
+
+    zh_m = make_row_legal(12, "ООО Жалмаус (безнал)", "", "Якутск, Чайковского, д. 16", 1)
+    zh_d = make_row_legal(13, "ЖАЛМАУС ООО", 'ООО "ЖАЛМАУС"', '677008, Саха /Якутия/ Респ, Якутск г, Чайковского ул, дом № 16', 0)
+    res_zh = OutletsDeduplicator([OutletRecord(0, zh_m, COL_INDICES), OutletRecord(1, zh_d, COL_INDICES)]).run()
+    assert len(res_zh) == 2 and res_zh[0][0] == res_zh[1][0]
+
+    de_m = make_row_legal(14, "Дернин Денис Андреевич ИП", "", "Россия. 634040. Томская обл. г. Томск Иркутский Тракт 44", 1)
+    de_d = make_row_legal(15, "Дернин Д.А. (р)", "ИП Дернин Денис Андреевич", "Россия, Томская область, Томкс, Иркутский тракт, 44", 0)
+    res_de = OutletsDeduplicator([OutletRecord(0, de_m, COL_INDICES), OutletRecord(1, de_d, COL_INDICES)]).run()
+    assert len(res_de) == 2 and res_de[0][0] == res_de[1][0]
+
+    # 3. Pyaterochka: 'Московская ул.' in Чувашия, postal code '424039' containing '4039',
+    #    and border-agglomeration distinct-city + distinct-street + distinct-house (Москва vs Подольск) must all stay separate
+    p5_m = make_row(20, "3543-Пятерочка г. Ивантеевка", "Московская обл. г.Ивантеевка Новоселки ул. 8 магазин", 1, dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ", street="")
+    p5_d = make_row(21, "Дискаунтер_3543", "Чувашия, Алатырь г, Московская ул, 106А", 0, dist="ПЯТЁРОЧКА", street="")
+    res_p5 = OutletsDeduplicator([OutletRecord(0, p5_m, COL_INDICES), OutletRecord(1, p5_d, COL_INDICES)]).run()
+    assert len(res_p5) == 1 and res_p5[0][1] == STATUS_UNIQUE
+
+    p5_m2 = make_row(22, "4039-Пятерочка д. Степанщино", "Московская обл. д.Степанщино Центральная ул. 55", 1, dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ", street="")
+    p5_d2 = make_row(23, "Дискаунтер_4039", "424039, Республика Марий Эл, г.Йошкар-Ола, Красноармейская ул., 116, А", 0, dist="ПЯТЁРОЧКА", street="")
+    res_p5_2 = OutletsDeduplicator([OutletRecord(0, p5_m2, COL_INDICES), OutletRecord(1, p5_d2, COL_INDICES)]).run()
+    assert len(res_p5_2) == 1 and res_p5_2[0][1] == STATUS_UNIQUE
+
+    p5_m3 = make_row(24, "3825-Пятерочка г. Москва", "г. Москва г.Москва Гурьянова ул. 55 А", 1, dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ", street="")
+    p5_d3 = make_row(25, "Дискаунтер_3825", "142111, Московская обл., г.Подольск, Рязановское ш., 13", 0, dist="ПЯТЁРОЧКА", street="")
+    res_p5_3 = OutletsDeduplicator([OutletRecord(0, p5_m3, COL_INDICES), OutletRecord(1, p5_d3, COL_INDICES)]).run()
+    assert len(res_p5_3) == 1 and res_p5_3[0][1] == STATUS_UNIQUE
+
+    # 4. Street-typo blocking key: 'Севастьянова' vs 'Севостьянова', 'Революционная' vs 'Революциоонная',
+    #    dotless initials 'Черемисина С И' ('Велинградская' vs 'Велинградскся'), hyphenated city 'кош-хабль' vs 'кошхабль'
+    vs_m = make_row_legal(30, "Восканян Фрунзе Варданович - Омега", "", "694051, Сахалинская обл, Долинский р-н, Долинск г, Севастьянова ул, д. 8", 1)
+    vs_d = make_row_legal(31, "ИП Восканян Фрунзе Варданович", "ИП Восканян Фрунзе Варданович", "694051, Сахалинская обл, Долинский р-н, Долинск г, Севостьянова ул, д. 8", 0)
+    res_vs = OutletsDeduplicator([OutletRecord(0, vs_m, COL_INDICES), OutletRecord(1, vs_d, COL_INDICES)]).run()
+    assert len(res_vs) == 2 and res_vs[0][0] == res_vs[1][0]
+
+    br_m = make_row_legal(32, "Бороздина Н.Г. ИП", "", "658540, Алтайский край, Ребрихинский р-н, Ребриха с, Революционная ул, дом № 3", 1)
+    br_d = make_row_legal(33, "Бороздина Н.Г. ИП", "ИП Бороздина Наталья Геннадьевна", "658540, Алтайский край, Ребрихинский р-н, Ребриха с, Революциоонная ул, дом № 3", 0)
+    res_br = OutletsDeduplicator([OutletRecord(0, br_m, COL_INDICES), OutletRecord(1, br_d, COL_INDICES)]).run()
+    assert len(res_br) == 2 and res_br[0][0] == res_br[1][0]
+
+    ch_m = make_row_legal(34, "Черемисина С И", "", "Ставропольский край, г. Кисловодск, ул. Велинградская, д. 32", 1)
+    ch_d = make_row_legal(35, "ИП Черемисина С И. г. Кисловодск", "", "Ставропольский край, г. Кисловодск, ул. Велинградскся, д. 32", 0)
+    res_ch = OutletsDeduplicator([OutletRecord(0, ch_m, COL_INDICES), OutletRecord(1, ch_d, COL_INDICES)]).run()
+    assert len(res_ch) == 2 and res_ch[0][0] == res_ch[1][0]
+
+    kh_m = make_row_legal(36, "ИП Камова М.Б  а.Кош-Хабль ул.Пилорамная 2", "", "а. Кош-Хабль, Пилорамная, дом № 2", 1)
+    kh_d = make_row_legal(37, "Камова М.Б., КЧР  (БАГИРА)", "ИП Камова М.Б.", "КЧР, с.Кошхабль, ул. Пилорамная, 2", 0)
+    res_kh = OutletsDeduplicator([OutletRecord(0, kh_m, COL_INDICES), OutletRecord(1, kh_d, COL_INDICES)]).run()
+    assert len(res_kh) == 2 and res_kh[0][0] == res_kh[1][0]
+
+
 
 
 
