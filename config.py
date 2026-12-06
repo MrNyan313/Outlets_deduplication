@@ -9,11 +9,14 @@ RESULTS_DIR = PROJECT_ROOT / "Results"
 
 # National retail network distributors that must be matched in isolation
 NATIONAL_NETWORKS = {
+    "Азбука Вкуса (take off)",
     "Атак take off c 01.01.2019",
     "АШАН ООО (take-off) с 01.04.2018",
     "ГИПЕРГЛОБУС ООО (take-off)",
     "ДЕТСКИЙ МИР ПАО",
+    "Дикси ОНЛАЙН",
     "Дикси Юг АО (take-off) с 01.04.2018",
+    "ДРОГЕРИ РИТЕЙЛ ООО",
     "Лента ООО (take-off) с 01.04.2018",
     "МЕТРО КЭШ ЭНД КЕРРИ ООО (take-off) с 01.04.2018",
     "ОКЕЙ ООО (take off)",
@@ -22,6 +25,12 @@ NATIONAL_NETWORKS = {
     "СОЮЗ СВ. ИОАННА ВОИНА ООО (take-off) с 01.04.2018",
     "ТАНДЕР АО (take-off) с 01.04.2018",
 }
+
+TANDER_DISTRIBUTOR = "ТАНДЕР АО (take-off) с 01.04.2018"
+OKEY_DISTRIBUTOR = "ОКЕЙ ООО (take off)"
+AUCHAN_DISTRIBUTOR = "АШАН ООО (take-off) с 01.04.2018"
+METRO_DISTRIBUTOR = "МЕТРО КЭШ ЭНД КЕРРИ ООО (take-off) с 01.04.2018"
+DROGERI_DISTRIBUTOR = "ДРОГЕРИ РИТЕЙЛ ООО"
 
 # Distributors that require strictly identical subnetwork ("Подсеть") and Name
 STRICT_SUBNETWORK_DISTRIBUTORS = {
@@ -37,6 +46,7 @@ CODE_AND_SUBNETWORK_DISTRIBUTORS = {
 CODE_BASED_NETWORKS = {
     "Атак take off c 01.01.2019",
     "АШАН ООО (take-off) с 01.04.2018",
+    "Дикси ОНЛАЙН",
     "Дикси Юг АО (take-off) с 01.04.2018",
     "Лента ООО (take-off) с 01.04.2018",
     "МЕТРО КЭШ ЭНД КЕРРИ ООО (take-off) с 01.04.2018",

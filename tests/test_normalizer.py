@@ -402,6 +402,62 @@ def test_p0_p1_city_digit_bug_house_tails_store_codes_and_market_units():
     assert extract_market_units('конт 13-16') == {'контейнер': {'13', '14', '15', '16'}}
 
 
+def test_all_outlets_p0_p1_p2_normalizer_fixes():
+    from normalizer import extract_region_key
+
+    # 1. Region extraction (must unify msk/mo, spb/lo, never match street names)
+    assert extract_region_key('141400, Московская обл, Химки г, Ленинградское ш, 25') == 'мск_мо'
+    assert extract_region_key('125009, г. Москва, Тверская ул, д. 1') == 'мск_мо'
+    assert extract_region_key('190000, г. Санкт-Петербург, Невский пр, д. 10') == 'спб_ло'
+    assert extract_region_key('188640, Ленинградская обл, Всеволожск г, Колтушское ш, 12') == 'спб_ло'
+    assert extract_region_key('454000, Челябинская обл, Челябинск г, Ленина пр, 5') == 'челяби'
+    assert extract_region_key('620000, Свердловская обл, Екатеринбург г, Ленина ул, 10') == 'свердл'
+    assert extract_region_key('300000, г. Тула, Московское шоссе, д. 15') == ''
+    assert extract_region_key('Калужское шоссе, д. 22') == ''
+    assert extract_region_key('Чувашия, Чебоксарский р-н, Новое Атлашево п') == extract_region_key('Чувашская республика п.Новое Атлашево')
+    assert extract_region_key('х.Красный Крым') == ''
+
+    # 2. P0: Metro city-trailing codes & Pyaterochka 4-letter ASCII alpha codes
+    assert extract_store_code('МЕТРО Уфа 27') == '27'
+    assert extract_store_code('МЕТРО Москва 18') == '18'
+    assert extract_store_code('МЕТРО Набережные Челны 43') == '43'
+    assert extract_store_code('Дискаунтер_HAOK', allow_alpha_code=True) == 'HAOK'
+    assert extract_store_code('Дискаунтер_ABCD', allow_alpha_code=True) == 'ABCD'
+    assert extract_store_code('Пятерочка г', allow_alpha_code=True) == ''
+    assert extract_store_code('Пятерочка Клявлино', allow_alpha_code=True) == ''
+    assert extract_store_code('5024-Пятерочка г. Москва', 'ПЯТЁРОЧКА') == '5024'
+    assert extract_store_code('90-Пятерочка г. Красногорск', 'ПЯТЁРОЧКА') == '90'
+    assert extract_store_code('3286-Пятерочка(ЗАКРЫТ) г. Железнодорожный', 'ПЯТЁРОЧКА') == '3286'
+    assert extract_store_code('ПЕРЕКРЕСТОК ТД АО 2378 | новинки (нахабино)', 'ПЕРЕКРЕСТОК ТД АО') == '2378'
+
+    # 3. P2: Glued uppercase dock/channel codes for strict_regular
+    assert extract_store_code('РЦ для ГИП50', strict_regular=True) == 'ГИП50'
+    assert extract_store_code('РЦ для ГИП60', strict_regular=True) == 'ГИП60'
+    assert extract_store_code('Бурхонова Ш.М. ИП628606', strict_regular=True) == ''
+
+    # 4. P2: CSV house + korpus tail, 'маг.' stop-word in street, typo 'Ответственносью', glued postal/fiz.litso
+    assert extract_house_components(',675000, Амурская обл, , Благовещенск г, , Горького ул, 97, 1,') == ('97', '97к1')
+    assert extract_address_details(
+        '659714, Алтайский край, Поспелихинский р-н, Николаевка с, Советская ул маг.Ландыш, дом № 6'
+    ) == ('6', '6', 'николаевка', ['советская'])
+    assert clean_store_name('Общество с Ограниченной Ответственносью  "Янта-Чита-Розница"') == 'янта чита'
+    assert clean_store_name('Брылкина М.А. физ. лицо454139') == 'брылкина 454139'
+
+    # 5. Drogeri Retail store code & street type extraction
+    from normalizer import extract_drogeri_code, extract_street_type
+    assert extract_drogeri_code('улыбка радуги0369') == '369'
+    assert extract_drogeri_code('Улыбка Радуги 369') == '369'
+    assert extract_drogeri_code('ЭРА take off 983') == '983'
+    assert extract_drogeri_code('Альпари - Москва - 1050') == ''
+    assert extract_drogeri_code('Улыбка Радуги СПБ') == ''
+    assert extract_street_type('Ленина пр д57') == 'пр'
+    assert extract_street_type('184670, Гаджиево, Ленина ул 57/1') == 'ул'
+    assert extract_street_type('Советская пл. 5') == 'пл'
+    assert extract_street_type('Московское шоссе, д. 7') == 'ш'
+    assert extract_street_type('Академика Семихатова б-р 6') == 'бр'
+
+
+
 
 
 

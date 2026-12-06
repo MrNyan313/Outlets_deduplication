@@ -1974,6 +1974,237 @@ def test_audit_regression_guards_settlements_corp_bridges_legal_abbreviations():
     assert by_id_z['53'][0] != by_id_z['50'][0] and by_id_z['53'][1] == STATUS_UNIQUE
 
 
+def test_tander_unset_filter_globus_routing_and_p0_national_fixes():
+    """
+    All-outlets audit P0 + filters + routing:
+    - Tander IsVendor=0 rows with Подсеть='[not set]' or '' are filtered out by filter_tander_unset_subnetwork.
+    - ОКЕЙ ООО (take off) rows with Подсеть='Ru_Globus' route to ГИПЕРГЛОБУС, activate Globus masters,
+      match semicolon-joined Globus IsVendor=1 masters, and keep original raw_row distributor.
+    - МЕТРО masters with city before 1-2 digit code ('МЕТРО Уфа 27') match v0 ('27').
+    - ПЯТЁРОЧКА pure-alpha 4-letter codes ('Дискаунтер_HAOK') match 'X5 HAOK'.
+    - Cross-region reused-code collisions ('4852-Пятерочка' МО vs Челябинск; 'Лента 3640' СПб vs Карелия) are blocked,
+      while same-city oblast typos ('Дикси 50732' Звенигород) and placeholders ('Лента 4025') still merge.
+    """
+    from deduplicator import filter_tander_unset_subnetwork, filter_inactive_national_masters
+
+    # 1. filter_tander_unset_subnetwork
+    t_unset = make_row(1, "Обдукция", "г. Москва, ул. Ленина 1", 0, dist="ТАНДЕР АО (take-off) с 01.04.2018", subnetwork="[not set]")
+    t_empty = make_row(2, "Линден", "г. Москва, ул. Ленина 2", 0, dist="ТАНДЕР АО (take-off) с 01.04.2018", subnetwork="")
+    t_valid = make_row(3, "Природа", "г. Москва, ул. Ленина 3", 0, dist="ТАНДЕР АО (take-off) с 01.04.2018", subnetwork="Ru_Магнит")
+    t_v1 = make_row(4, "Обдукция", "г. Москва, ул. Ленина 1", 1, dist="ТАНДЕР АО (take-off) с 01.04.2018; СПЛАТ ГЛОБАЛ", subnetwork="[not set]")
+    reg_unset = make_row(5, "Маг", "г. Москва, ул. Ленина 5", 0, dist="АГУР ООО", subnetwork="[not set]")
+    kept, n_filt = filter_tander_unset_subnetwork([t_unset, t_empty, t_valid, t_v1, reg_unset], COL_INDICES)
+    assert n_filt == 2
+    assert {r[COL_INDICES['id']] for r in kept} == {'3', '4', '5'}
+
+    # 2. Globus v1 master fix + ОКЕЙ (Ru_Globus) routing
+    gl_m = make_row(10, "Гипер Глобус  Красногорск 1", "Красногорск, Новорижское ш., 22-й км, вл. 1, стр. 1", 1,
+                    dist="ГИПЕРГЛОБУС ООО (take-off); СПЛАТ ГЛОБАЛ", subnetwork="Ru_Globus")
+    gl_v0 = make_row(11, "КРС", "КРС", 0, dist="ГИПЕРГЛОБУС ООО (take-off)", subnetwork="Ru_Globus", street=" ")
+    ok_gl = make_row(12, "КРС", "КРС", 0, dist="ОКЕЙ ООО (take off)", subnetwork="Ru_Globus", street=" ")
+    # Even if ONLY ОКЕЙ (Ru_Globus) is present in IsVendor=0, Globus master must NOT be skipped
+    kept_nat, n_skip = filter_inactive_national_masters([gl_m, ok_gl], COL_INDICES)
+    assert n_skip == 0 and len(kept_nat) == 2
+
+    res_gl = OutletsDeduplicator([
+        OutletRecord(0, gl_m, COL_INDICES),
+        OutletRecord(1, gl_v0, COL_INDICES),
+        OutletRecord(2, ok_gl, COL_INDICES),
+    ]).run(include_similarity=True)
+    by_id_gl = {r[2][COL_INDICES['id']]: r for r in res_gl}
+    assert by_id_gl['10'][0] == by_id_gl['11'][0] == by_id_gl['12'][0]
+    assert by_id_gl['12'][2][COL_INDICES['Дистрибьютор']] == "ОКЕЙ ООО (take off)"
+
+    # 3. Metro 1-2 digit master codes ('МЕТРО Уфа 27')
+    m_met = make_row(20, "МЕТРО Уфа 27", "Уфа, Кировский район, ул. Рубежная, д. 170", 1,
+                     dist="МЕТРО КЭШ ЭНД КЕРРИ ООО (take-off) с 01.04.2018; СПЛАТ ГЛОБАЛ", subnetwork="Ru_Metro")
+    d_met = make_row(21, "27", "Башкортостан Респ, Уфа г, Рубежная ул, 170", 0,
+                     dist="МЕТРО КЭШ ЭНД КЕРРИ ООО (take-off) с 01.04.2018", subnetwork="Ru_Metro")
+    res_met = OutletsDeduplicator([OutletRecord(0, m_met, COL_INDICES), OutletRecord(1, d_met, COL_INDICES)]).run()
+    assert len(res_met) == 2 and res_met[0][0] == res_met[1][0] and res_met[1][1] == STATUS_IDENTICAL
+
+    # 4. Pyaterochka 4-letter pure-alpha code ('Дискаунтер_HAOK')
+    m_p5a = make_row(30, "X5 HAOK", "Нижегородская обл, Нижний Новгород г, Генерала Ивлиева ул, 1", 1,
+                     dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ", subnetwork="Ru_Пятерочка")
+    d_p5a = make_row(31, "Дискаунтер_HAOK", "Нижегородская обл, Нижний Новгород г, Генерала Ивлиева ул, 1", 0,
+                     dist="ПЯТЁРОЧКА", subnetwork="Ru_Пятерочка")
+    res_p5a = OutletsDeduplicator([OutletRecord(0, m_p5a, COL_INDICES), OutletRecord(1, d_p5a, COL_INDICES)]).run()
+    assert len(res_p5a) == 2 and res_p5a[0][0] == res_p5a[1][0] and res_p5a[1][1] == STATUS_IDENTICAL
+
+    # 5. Pyaterochka & Lenta cross-region collision guard (and safety on same-city oblast typo & placeholder)
+    m_col = make_row(40, "4852-Пятерочка", "Московская обл. п.Елизаветино Центральная ул. 1", 1, dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ")
+    d_col = make_row(41, "Пятёрочка 4852", "Челябинская обл., Троицк, Гагарина улица, 16в", 0, dist="ПЯТЁРОЧКА")
+    res_col = OutletsDeduplicator([OutletRecord(0, m_col, COL_INDICES), OutletRecord(1, d_col, COL_INDICES)]).run()
+    assert len(res_col) == 1 and res_col[0][1] == STATUS_UNIQUE
+
+    m_lcol = make_row(42, "Лента 3640", "Санкт-Петербург г, Гражданский пр-кт, 39", 1, dist="Лента ООО (take-off) с 01.04.2018; СПЛАТ ГЛОБАЛ")
+    d_lcol = make_row(43, "Лента 3640", "Карелия, Сортавала г, Победы ул, 21", 0, dist="Лента ООО (take-off) с 01.04.2018")
+    res_lcol = OutletsDeduplicator([OutletRecord(0, m_lcol, COL_INDICES), OutletRecord(1, d_lcol, COL_INDICES)]).run()
+    assert len(res_lcol) == 1 and res_lcol[0][1] == STATUS_UNIQUE
+
+    # Oblast typo on SAME city+street ('Звенигород, Строителей') MUST STILL MERGE
+    m_dx = make_row(44, "50732 Дикси", ", Мурманская обл., Звенигород, Строителей проезд, 2", 1, dist="Дикси Юг АО (take-off) с 01.04.2018; СПЛАТ ГЛОБАЛ")
+    d_dx = make_row(45, "ДИКСИ-50732", "Московская область, г. Звенигород, Строителей проезд, 2", 0, dist="Дикси Юг АО (take-off) с 01.04.2018")
+    res_dx = OutletsDeduplicator([OutletRecord(0, m_dx, COL_INDICES), OutletRecord(1, d_dx, COL_INDICES)]).run()
+    assert len(res_dx) == 2 and res_dx[0][0] == res_dx[1][0] and res_dx[1][1] == STATUS_IDENTICAL
+
+    # Placeholder address containing store code ('Москва г, Лента/4025') MUST STILL MERGE
+    m_lph = make_row(46, "Лента 4025", "Москва г, Лента/4025", 1, dist="Лента ООО (take-off) с 01.04.2018; СПЛАТ ГЛОБАЛ")
+    d_lph = make_row(47, "Лента 4025", "Томская обл, Томский р-н, Зональная Станция п, Тихая 1", 0, dist="Лента ООО (take-off) с 01.04.2018")
+    res_lph = OutletsDeduplicator([OutletRecord(0, m_lph, COL_INDICES), OutletRecord(1, d_lph, COL_INDICES)]).run()
+    assert len(res_lph) == 2 and res_lph[0][0] == res_lph[1][0]
+
+
+def test_p1_p2_optprom_address_in_name_market_units_auchan_and_new_nationals():
+    """
+    All-outlets audit P1 (5, 7-list, 8) + P2 (9, 10, 11):
+    - ОПТПРОМ glued postal/address suffix ('физ. лицо454139...', 'ИПСвердловская обл...'): matches clean master
+      and blocks different IPs ('Бурхонова ИП628606' vs 'Ахмедов ИП628606').
+    - Address-in-name: secondary settlement ('Витязево') and single-word rhyming surnames ('Макарьева' vs 'Лазарева') rejected.
+    - Conflicting market pavilions ('пав. 34' vs 'пав. 50') rejected even for same entrepreneur.
+    - Auchan code-less v1 master ('Ашан Ижевск') matches v0 '(057) IZHEVSK' AND same-code twin '57'.
+    - Дикси ОНЛАЙН isolated in Step 3, shares coverage master when both listed (GID 3048).
+    - Minor parsing: 'Ответственносью', CSV ', 97, 1,', 'Советская ул маг.Ландыш', 'РЦ для ГИП50' vs 'ГИП60'.
+    """
+    # 1. ОПТПРОМ recall & precision
+    m_br = make_row_legal(1, "Брылкина М.А. физ. лицо", "", "454139, Челябинская обл, Челябинск г, Дербентская ул, д. 45, кор. 1", 1, dist="ОПТПРОМ ООО (Урал); СПЛАТ ГЛОБАЛ")
+    d_br = make_row_legal(2, "Брылкина М.А. физ. лицо454139, Челябинская обл, Че", "ИП Брылкина Марина Анатольевна", "454139, Челябинская обл, Челябинск г, Дербентская ул, д. 45, кор. 1", 0, dist="ОПТПРОМ ООО (Урал)")
+    res_br = OutletsDeduplicator([OutletRecord(0, m_br, COL_INDICES), OutletRecord(1, d_br, COL_INDICES)]).run()
+    assert len(res_br) == 2 and res_br[0][0] == res_br[1][0] and res_br[1][1] == STATUS_IDENTICAL
+
+    m_kr = make_row_legal(3, "Корюкова Н.В ИП", "", "Свердловская обл, Екатеринбург г, Космонавтов пр-кт, д. 10", 1, dist="ОПТПРОМ ООО (Урал); СПЛАТ ГЛОБАЛ")
+    d_kr = make_row_legal(4, "Корюкова Н.В ИПСвердловская обл, Екатеринбург г, К", "ИП Корюкова Наталья Владимировна", "Свердловская обл, Екатеринбург г, Космонавтов пр-кт, д. 10", 0, dist="ОПТПРОМ ООО (Урал)")
+    res_kr = OutletsDeduplicator([OutletRecord(0, m_kr, COL_INDICES), OutletRecord(1, d_kr, COL_INDICES)]).run()
+    assert len(res_kr) == 2 and res_kr[0][0] == res_kr[1][0] and res_kr[1][1] == STATUS_IDENTICAL
+
+    d_bu = make_row_legal(5, "Бурхонова Ш.М. ИП628606, ХМАО - Югра АО, Нижневарт", "ИП Бурхонова Шоира Мирзокурбоновна", "628606, Ханты-Мансийский Автономный округ - Югра АО, Нижневартовск г, Победы пр-кт, д. 10", 0, dist="ОПТПРОМ ООО (Урал)")
+    d_ah = make_row_legal(6, "Ахмедов В.Э.ИП628606, ХМАО - Югра АО, Нижневартовс", "ИП Ахмедов Вугар Элчин Оглы", "628606, Ханты-Мансийский Автономный округ - Югра АО, Нижневартовск г, Победы пр-кт, д. 10", 0, dist="ОПТПРОМ ООО (Урал)")
+    res_ba = OutletsDeduplicator([OutletRecord(0, d_bu, COL_INDICES), OutletRecord(1, d_ah, COL_INDICES)]).run()
+    assert len(res_ba) == 2 and res_ba[0][0] != res_ba[1][0]
+
+    # 2. Address-in-name: Витязево settlement & Макарьева vs Лазарева rhyming surnames
+    m_ar = make_row_legal(10, "Арутюнян Ш.Л. ИП////// п. Витязево, ул. Скифская, д. 14, магазин Копеечка", "", "353417, Краснодарский край, Анапский р-н, Анапа г, Витязево с, Скифская ул, дом № 14", 1)
+    d_bl = make_row_legal(11, "Бламбирус К.А. ИП//////п. Витязево, ул. Скифская, д. 14", "ИП Бламбирус Ксения Андреевна", "353417, Краснодарский край, Анапский р-н, Анапа г, Витязево с, Скифская ул, дом № 14", 0)
+    res_ab = OutletsDeduplicator([OutletRecord(0, m_ar, COL_INDICES), OutletRecord(1, d_bl, COL_INDICES)]).run()
+    assert len(res_ab) == 1 and res_ab[0][1] == STATUS_UNIQUE
+
+    m_mk = make_row_legal(12, "Макарьева Е.И. ИП п. Янтарный, ул. Индустриальная, д. 24 А", "", "346715, Ростовская обл, Аксайский р-н, Янтарный п, Индустриальная ул, дом № 24, корпус А", 1)
+    d_lz = make_row_legal(13, "Лазарева Л.И. ИП п. Янтарный, ул. Индустриальная, д. 24 А", "ИП Лазарева Лидия Ивановна", "346715, Ростовская обл, Аксайский р-н, Янтарный п, Индустриальная ул, дом № 24, корпус А", 0)
+    res_ml = OutletsDeduplicator([OutletRecord(0, m_mk, COL_INDICES), OutletRecord(1, d_lz, COL_INDICES)]).run()
+    assert len(res_ml) == 1 and res_ml[0][1] == STATUS_UNIQUE
+
+    # 3. Conflicting pavilions for SAME owner -> do NOT merge (even with a pavilion-less bridging record in Step 2b!)
+    m_rd = make_row_legal(20, "ИП Радченко Роман Анатольевич", "", "г. Владивосток, Адмирала Юмашева, д. 2, пав. 34", 1)
+    d_rd_bridge = make_row_legal(210, "ИП Радченко Роман Анатольевич", "ИП Радченко Роман Анатольевич", "г. Владивосток, Адмирала Юмашева, д. 2", 0)
+    d_rd = make_row_legal(21, "ИП Радченко Роман Анатольевич", "ИП Радченко Роман Анатольевич", "г. Владивосток, Адмирала Юмашева, д. 2, пав. 50", 0)
+    res_rd = OutletsDeduplicator([OutletRecord(i, r, COL_INDICES) for i, r in enumerate([m_rd, d_rd_bridge, d_rd])]).run()
+    by_rd = {r[2][0]: r for r in res_rd}
+    assert by_rd["20"][0] == by_rd["210"][0]
+    assert by_rd["21"][0] != by_rd["20"][0] and by_rd["21"][1] == STATUS_UNIQUE
+
+    # 4. Auchan code-less v1 geo fallback + Step 2b same-code twin attachment
+    m_au = make_row(30, "Ашан Ижевск", "г. Ижевск, г. Ижевск, ул. Ленина, д. 136", 1,
+                    dist="АШАН ООО (take-off) с 01.04.2018; СПЛАТ ГЛОБАЛ", subnetwork="Ru_Ашан")
+    d_au1 = make_row(31, "(057) IZHEVSK", "Удмуртия, гИжевск, ул. Ленина, 136", 0,
+                     dist="АШАН ООО (take-off) с 01.04.2018", subnetwork="Ru_Ашан")
+    d_au2 = make_row(32, "57", "(057) IZHEVSK", 0,
+                     dist="АШАН ООО (take-off) с 01.04.2018", subnetwork="Ru_Ашан", street=" ")
+    res_au = OutletsDeduplicator([OutletRecord(i, r, COL_INDICES) for i, r in enumerate([m_au, d_au1, d_au2])]).run()
+    assert len(res_au) == 3 and res_au[0][0] == res_au[1][0] == res_au[2][0]
+
+    # 5. Дикси ОНЛАЙН: isolated in Step 3 when no shared master, shares master when both listed (GID 3048)
+    d_do = make_row(40, "ДИКСИ-47280", "г.Луга, пр-кт Урицкого, д.39", 0, dist="Дикси ОНЛАЙН")
+    d_dy = make_row(41, "ДИКСИ-47280", "г.Луга, пр-кт Урицкого, д.39", 0, dist="Дикси Юг АО (take-off) с 01.04.2018")
+    res_iso = OutletsDeduplicator([OutletRecord(0, d_do, COL_INDICES), OutletRecord(1, d_dy, COL_INDICES)]).run()
+    assert len(res_iso) == 2 and res_iso[0][0] != res_iso[1][0]
+
+    m_sh = make_row(42, "71058 Дикси", "Тульская обл., Тула, Михеева улица, 15", 1,
+                    dist="Дикси ОНЛАЙН; Дикси Юг АО (take-off) с 01.04.2018; СПЛАТ ГЛОБАЛ")
+    d_sh1 = make_row(43, "ДИКСИ-71058", "г.Тула, ул. Михеева, д.15", 0, dist="Дикси Юг АО (take-off) с 01.04.2018")
+    d_sh2 = make_row(44, "71058", "г.Тула, ул.Михеева, д.15", 0, dist="Дикси ОНЛАЙН")
+    res_sh = OutletsDeduplicator([OutletRecord(i, r, COL_INDICES) for i, r in enumerate([m_sh, d_sh1, d_sh2])]).run()
+    assert len(res_sh) == 3 and res_sh[0][0] == res_sh[1][0] == res_sh[2][0]
+
+    # 6. Minor parsing P2.11: 'Ответственносью', 'Советская ул маг.Ландыш', 'РЦ для ГИП50' vs 'ГИП60'
+    m_g50 = make_row_legal(50, "РЦ для ГИП50", "", "142184, Московская обл, Подольск г, Коммунальная ул, дом 30, корп. 1", 1)
+    d_g60 = make_row_legal(51, "РЦ для ГИП60", 'АО "УК "СТАРТ"', "142184, Московская обл, Подольск г, Коммунальная ул, дом 30, корп. 1", 0)
+    res_g = OutletsDeduplicator([OutletRecord(0, m_g50, COL_INDICES), OutletRecord(1, d_g60, COL_INDICES)]).run()
+    assert len(res_g) == 1 and res_g[0][1] == STATUS_UNIQUE
+
+    m_ya = make_row_legal(52, 'Общество с Ограниченной Ответственносью  "Янта-Чита-Розница"', "", "672014, Забайкальский край, Чита г, Набережная ул, дом № 86", 1)
+    d_ya = make_row_legal(53, 'ООО "Янта-Чита-Розница" (г.Чита  ул. Набережная, 86  Янта)', 'ООО "Янта-Чита-Розница"', "672014, Забайкальский край, Чита г, Набережная ул, дом 86", 0)
+    res_ya = OutletsDeduplicator([OutletRecord(0, m_ya, COL_INDICES), OutletRecord(1, d_ya, COL_INDICES)]).run()
+    assert len(res_ya) == 2 and res_ya[0][0] == res_ya[1][0]
+
+    m_bn = make_row_legal(54, "Бондарь Марина Сергеевна ИП(Рубцовск)", "", "659714, Алтайский край, Поспелихинский р-н, Николаевка с, Советская ул, дом № 6", 1)
+    d_bn = make_row_legal(55, "Бондарь М.С.", "ИП Бондарь Марина Сергеевна", "659714, Алтайский край, Поспелихинский р-н, Николаевка с, Советская ул маг.Ландыш, дом № 6", 0)
+    res_bn = OutletsDeduplicator([OutletRecord(0, m_bn, COL_INDICES), OutletRecord(1, d_bn, COL_INDICES)]).run()
+    assert len(res_bn) == 2 and res_bn[0][0] == res_bn[1][0]
+
+
+def test_drogeri_retail_hybrid_rule():
+    """
+    Hybrid matching rule for ДРОГЕРИ РИТЕЙЛ ООО (Улыбка Радуги / Альпари):
+    - Pass 1: integer code without leading zeros ('улыбка радуги0369' <-> 'Улыбка Радуги 369',
+      'улыбка радуги0983' <-> 'ЭРА take off 983') -> IDENTICAL (100%).
+    - Pass 1 blocks conflicting explicit codes ('улыбка радуги4117' vs 'ЭРА take off 1906').
+    - Pass 2: strict address fallback for uncoded 'Улыбка Радуги СПБ' / legacy 'Альпари - Москва - 1045'
+      -> SIMILAR (85%) when unique city & unique v0 code, matching full street stems + street type + exact full_house.
+    - Pass 2 blocks street-type mismatch ('Московский пр.' vs 'Московская ул.'), partial street mismatch
+      ('Большая Советская' vs 'Советская'), and multi-code/multi-city ambiguity ('Кирова ул. 5').
+    """
+    dist_v0 = "ДРОГЕРИ РИТЕЙЛ ООО"
+    dist_v1 = "ДРОГЕРИ РИТЕЙЛ ООО; СПЛАТ ГЛОБАЛ"
+
+    rows = [
+        # Pass 1: code 369 beats wrong-city SPb master on Lenina 57
+        make_row(1, "Улыбка Радуги 369", "198320, Санкт-Петербург, Красное Село, Ленина пр д57", 1, dist=dist_v1, subnetwork="Ru_Улыбка Радуги"),
+        make_row(2, "Улыбка Радуги СПБ", "184670, Мурманская обл., Гаджиево, Ленина ул 57/1", 1, dist=dist_v1, subnetwork="Ru_Улыбка Радуги"),
+        make_row(3, "улыбка радуги0369", "Ленина пр д57", 0, dist=dist_v0, subnetwork="[not set]"),
+        # Pass 1: ЭРА take off 983
+        make_row(4, "ЭРА take off 983", "Архангельск, Тимме ул., 4, к5", 1, dist=dist_v1, subnetwork="Ru_Улыбка Радуги"),
+        make_row(5, "улыбка радуги0983", "Тимме ул. 4 корп. 5", 0, dist=dist_v0, subnetwork="[not set]"),
+        # Pass 1 conflict: 4117 vs 1906 on same street -> must NOT merge
+        make_row(6, "ЭРА take off 1906", "г Москва, ул Поляны, д 5", 1, dist=dist_v1, subnetwork="Ru_Улыбка Радуги"),
+        make_row(7, "улыбка радуги4117", "Поляны ул. 5", 0, dist=dist_v0, subnetwork="[not set]"),
+        # Pass 2 clean hits: uncoded Улыбка Радуги СПБ and legacy Alpari
+        make_row(8, "Улыбка Радуги СПБ", "198096, г. Санкт-Петербург, Санкт-Петербург, Автовская ул., д4", 1, dist=dist_v1, subnetwork="Ru_Улыбка Радуги"),
+        make_row(9, "улыбка радуги0001", "Автовская ул д4", 0, dist=dist_v0, subnetwork="[not set]"),
+        make_row(10, "Альпари - Москва - 1045", "г.Москва, Проспект Мира д.78А", 1, dist=dist_v1, subnetwork="Ru_Улыбка Радуги"),
+        make_row(11, "улыбка радуги0769", "Мира пр. 78А", 0, dist=dist_v0, subnetwork="[not set]"),
+        # Pass 2 street type guard: Московский пр. 10 != Московская ул. 10
+        make_row(12, "Улыбка Радуги СПБ", "173014, Новгородская обл., Великий Новгород, Московская ул., д. 10", 1, dist=dist_v1, subnetwork="Ru_Улыбка Радуги"),
+        make_row(13, "улыбка радуги4447", "Московский пр. 10", 0, dist=dist_v0, subnetwork="[not set]"),
+        # Pass 2 full street set guard: Большая Советская 28 != Советская 28
+        make_row(14, "Альпари Казань", "г.Болгары, ул.Советская, 28", 1, dist=dist_v1, subnetwork="Ru_Улыбка Радуги"),
+        make_row(15, "улыбка радуги5526", "Большая Советская ул. 28", 0, dist=dist_v0, subnetwork="[not set]"),
+        # Pass 2 multi-code v0 ambiguity guard: 4058 and 0102 both on Кирова ул. 5 -> neither merges with Ковдор!
+        make_row(16, "Улыбка Радуги СПБ", "184141, Мурманская обл., Ковдор, Кирова ул., д5", 1, dist=dist_v1, subnetwork="Ru_Улыбка Радуги"),
+        make_row(17, "улыбка радуги4058", "Кирова ул. 5", 0, dist=dist_v0, subnetwork="[not set]"),
+        make_row(18, "улыбка радуги0102", "Кирова ул. д5", 0, dist=dist_v0, subnetwork="[not set]"),
+    ]
+
+    recs = [OutletRecord(i, r, COL_INDICES) for i, r in enumerate(rows)]
+    res = OutletsDeduplicator(recs).run(include_similarity=True)
+    by_id = {r[2][0]: r for r in res}
+
+    # Pass 1: 369 and 983 -> IDENTICAL 100%
+    assert by_id["3"][0] == by_id["1"][0] and by_id["3"][1] == STATUS_IDENTICAL and by_id["3"][3] == 100.0
+    assert "2" not in by_id
+    assert by_id["5"][0] == by_id["4"][0] and by_id["5"][1] == STATUS_IDENTICAL and by_id["5"][3] == 100.0
+    # Pass 1 code conflict: 4117 stays UNIQUE
+    assert "6" not in by_id and by_id["7"][1] == STATUS_UNIQUE
+    # Pass 2 clean hits: Автовская д4 and Мира пр. 78А -> SIMILAR 85%
+    assert by_id["9"][0] == by_id["8"][0] and by_id["9"][1] == STATUS_SIMILAR and by_id["9"][3] == 85.0
+    assert by_id["11"][0] == by_id["10"][0] and by_id["11"][1] == STATUS_SIMILAR and by_id["11"][3] == 85.0
+    # Pass 2 guards: street type, full street set, multi-code ambiguity all rejected
+    assert "12" not in by_id and by_id["13"][1] == STATUS_UNIQUE
+    assert "14" not in by_id and by_id["15"][1] == STATUS_UNIQUE
+    assert "16" not in by_id and by_id["17"][1] == STATUS_UNIQUE and by_id["18"][1] == STATUS_UNIQUE
+    assert by_id["17"][0] != by_id["18"][0]
+
+
+
 
 
 

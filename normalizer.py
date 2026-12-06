@@ -74,7 +74,7 @@ ADDRESS_STOP_WORDS = REGION_WORDS | {
     'ссив', 'дискаунтер', 'гипермаркет', 'супермаркет', 'индекс',
 }
 
-EXPLICIT_STREET_STOP_WORDS = ADDRESS_STOP_WORDS - REGION_ADJECTIVES
+EXPLICIT_STREET_STOP_WORDS = (ADDRESS_STOP_WORDS - REGION_ADJECTIVES) | {'маг', 'магазин', 'ртт'}
 
 MAJOR_CITIES = {
     'москва', 'санкт-петербург', 'петербург', 'севастополь',
@@ -167,6 +167,10 @@ _COMMA_LIT_RE = re.compile(r'(\d+)\s*,\s*(?!к\b|с\b|д\b|п\b|г\b)([а-яa-z]
 _CSV_APT_TAIL_RE = re.compile(
     rf'(\b(?:{STREET_TYPES}|мкр|кв-л|линия)\.?\s*,\s*\d+[а-яa-z]?(?:\s*[/\\]\s*\d{{1,4}})?)\s*,,\s*\d+\s*$'
 )
+# Standard 1C/KLADR CSV export ending '<street>, <house>, <korpus>,' (e.g. 'Горького ул, 97, 1,' -> '97 корп 1')
+_CSV_KORP_TAIL_RE = re.compile(
+    rf'(\b(?:{STREET_TYPES}|мкр|кв-л|линия)\.?\s*,\s*\d+[а-яa-z]?)\s*,\s*(\d{{1,3}}[а-яa-z]?)\s*,\s*$'
+)
 _UNIT_SPLIT_RE = re.compile(
     r'\b(?:кв(?!-л)(?![^,]*,\s*(?:дом|д|зд|здание)\.?\s*(?:№\s*)?\d)|'
     r'квартира|пом|помещение|комн|оф|офис|эт|этаж|место|контейнер|бутик|павильон|секция)\b'
@@ -223,14 +227,26 @@ _SC_PREF_RE = re.compile(
     r'\b(дискаунтер|гипермаркет|супермаркет|магазин|маг|тт|пятерочка|верный|атак(?:\s+ооо)?|чижик|даркстор|x5|х5|дикси|метро|metro|ашан|лента)(?:[_ \-]+|(?=\d))(?:дикси[_ \-]+)?([0-9a-zA-Zа-яА-Я]+)\b',
     re.IGNORECASE,
 )
+_SC_METRO_CITY_RE = re.compile(r'\b(?:метро|metro)\b[^0-9()]{1,40}\b(\d{1,3})\b', re.IGNORECASE)
 _SC_PURE_RE = re.compile(r'^[0-9a-zA-Zа-яА-Я]{1,7}$')
-_SC_TRAIL_RE = re.compile(r'^([0-9a-zA-Zа-яА-Я]+)\s+(?:дикси|метро|metro|ашан|лента)\b', re.IGNORECASE)
+_SC_TRAIL_RE = re.compile(
+    r'^([0-9a-zA-Zа-яА-Я]+)[\s_-]+(?:дикси|метро|metro|ашан|лента|пятерочка)\b',
+    re.IGNORECASE,
+)
 _SC_MIXED_RE = re.compile(r'(?:^|[^a-zA-Zа-яА-Я0-9])([a-zA-Zа-яА-Я0-9]{3,6})(?:$|[^a-zA-Zа-яА-Я0-9])')
+_SC_BRAND_NUM_RE = re.compile(r'\b([А-ЯA-Z]{3,5})(\d{1,4})\b')
+_SC_BRAND_NUM_STOP = {
+    'ооо', 'зао', 'оао', 'пао', 'флп', 'спд', 'инн', 'огрн', 'кпп', 'ртт',
+    'дом', 'стр', 'корп', 'лит', 'мкр', 'пав', 'сек', 'ряд', 'скл', 'тел',
+    'дог', 'ндс', 'упд', 'эдо', 'пер', 'бул', 'наб', 'пос', 'пгт', 'обл', 'респ',
+}
 
 # Store name cleaning regexes
 _STRIP_LEAD_ACC_ID_RE = re.compile(
     r'^\s*(?:\d{4,7}\s*[.,_-]+\s*|\d{5,7}\s+(?=[а-яa-z])|\d{4}\s+(?!мелочей\b|год|лет)(?=[а-яa-z]))'
 )
+_GLUED_POSTAL_SPLIT_RE = re.compile(r'(?<=[а-яa-z])(?=\d{6}\b)')
+_CLEAN_FIZ_LITSO_RE = re.compile(r'\bфиз\.?\s*лиц[оа]\b')
 _CLEAN_RF_RE = re.compile(r'^\s*рф\b[\s,.-]*(?=[а-яa-z0-9])')
 _CLEAN_DELIV_RE = re.compile(r'-?\s*адрес\s+доставки(?:_\d+)?')
 _CLEAN_PAREN_NOISE_RE = re.compile(
@@ -240,7 +256,7 @@ _CLEAN_IP_FULL_RE = re.compile(
     r'\bиндивидуальн(?:ый|ого)\s+предпринимател[ья]\b'
     r'|\bфизическ(?:ое|ого)\s+лиц[оа]\s*[-–]?\s*предпринимател[ья]\b'
 )
-_CLEAN_OOO_FULL_RE = re.compile(r'\bобществ[оа]\s+с\s+ограничен{1,2}ой\s+ответст?венност[ьию]+\b')
+_CLEAN_OOO_FULL_RE = re.compile(r'\bобществ[оа]\s+с\s+ограничен{1,2}ой\s+ответст?венност?[ьию]+\b')
 _CLEAN_TD_FULL_RE = re.compile(r'\bторгов(?:ый|ого)\s+дом[а]?\b')
 _CLEAN_PCT_PO_RE = re.compile(r'\b\d+\s*%\s*п\s*[/\\.]?\s*о\b')
 _CLEAN_PO_RE = re.compile(r'\bп\s*[/\\.]\s*о\b')
@@ -356,6 +372,119 @@ _DM_RE = re.compile(r'^ДМ\b')
 _DM_ZOO_RE = re.compile(r'^ЗОО\b')
 _DM_RC_RE = re.compile(r'^РЦ\b')
 
+_DROGERI_CODE_RE = re.compile(
+    r'(?:улыбка\s+радуги|эра\s+take\s+off)[^a-zа-я0-9]*0*([1-9]\d*|0)\b',
+    re.IGNORECASE,
+)
+_STREET_TYPE_RE = re.compile(
+    r'\b(ул|улица|пр-кт|пр-т|пр|проспект|пл|площадь|б-р|бульвар|пер|переулок|ш|шоссе|наб|набережная|аллея|ал|проезд|пр-д|линия|тракт|дорога)\.?(?=\s|,|$|\d)',
+    re.IGNORECASE,
+)
+_STREET_TYPE_MAP = {
+    'ул': 'ул', 'улица': 'ул',
+    'пр-кт': 'пр', 'пр-т': 'пр', 'пр': 'пр', 'проспект': 'пр',
+    'пл': 'пл', 'площадь': 'пл',
+    'б-р': 'бр', 'бульвар': 'бр',
+    'пер': 'пер', 'переулок': 'пер',
+    'ш': 'ш', 'шоссе': 'ш',
+    'наб': 'наб', 'набережная': 'наб',
+    'аллея': 'ал', 'ал': 'ал',
+    'проезд': 'прд', 'пр-д': 'прд',
+    'линия': 'лин',
+    'тракт': 'тр',
+    'дорога': 'дор',
+}
+
+
+def extract_drogeri_code(name: str) -> str:
+    """
+    Extracts canonical integer store code (without leading zeros) for ДРОГЕРИ РИТЕЙЛ ООО
+    ('Улыбка Радуги' / 'ЭРА take off'), explicitly excluding legacy 'Альпари' store codes.
+    """
+    if not name:
+        return ""
+    s = str(name).strip().replace("ё", "е").replace("Ё", "Е")
+    if "альпари" in s.lower():
+        return ""
+    m = _DROGERI_CODE_RE.search(s)
+    return m.group(1) if m else ""
+
+
+def extract_street_type(addr: str) -> str:
+    """Extracts normalized Russian street type ('ул', 'пр', 'пл', 'бр', 'пер', 'ш', 'наб', etc.)."""
+    if not addr:
+        return ""
+    s = str(addr).lower().replace("ё", "е")
+    m = _STREET_TYPE_RE.search(s)
+    return _STREET_TYPE_MAP.get(m.group(1), "") if m else ""
+
+# Federal subject / region extraction for cross-region code-collision guards (never matches street names!)
+_REGION_OBL_RE = re.compile(
+    r'\b(московск\w*|ленинградск\w*|краснодарск\w*|ставропольск\w*|ростовск\w*|нижегородск\w*|самарск\w*|'
+    r'свердловск\w*|новосибирск\w*|челябинск\w*|воронежск\w*|волгоградск\w*|пермск\w*|красноярск\w*|приморск\w*|'
+    r'хабаровск\w*|сахалинск\w*|амурск\w*|иркутск\w*|омск\w*|тюменск\w*|кемеровск\w*|томск\w*|алтайск\w*|'
+    r'архангельск\w*|вологодск\w*|кировск\w*|курск\w*|белгородск\w*|брянск\w*|тульск\w*|калужск\w*|рязанск\w*|'
+    r'ярославск\w*|костромск\w*|ивановск\w*|владимирск\w*|тверск\w*|смоленск\w*|псковск\w*|новгородск\w*|'
+    r'мурманск\w*|калининградск\w*|саратовск\w*|пензенск\w*|ульяновск\w*|оренбургск\w*|астраханск\w*|'
+    r'тамбовск\w*|липецк\w*|орловск\w*|курганск\w*|забайкальск\w*|камчатск\w*|магаданск\w*|еврейск\w*)'
+    r'\s+(?:обл|област[ьи]|кра[йя]|автономн\w*)\b'
+)
+_REGION_RESP_RE = re.compile(
+    r'\b(татарстан|башкортостан|башкири\w*|дагестан|чеченск\w*|чечн\w*|ингушети\w*|осети\w*|алани\w*|'
+    r'(?<!красный\s)(?<!старый\s)крым|севастопол\w*|днр|донецк\w*|лнр|луганск\w*|марий|чуваш\w*|удмурт\w*|мордов\w*|калмык\w*|'
+    r'адыге\w*|якути\w*|саха|бурят\w*|коми|карел\w*|хакас\w*|тыва|тува|хмао|югра|янао|кабардино|карачаево)\b'
+    r'(?!\s*(?:ул|улица|пер|переулок|пр-кт|пр-т|проспект|ш|шоссе|б-р|бульвар|пл|площадь)\b)'
+)
+_REGION_MSK_RE = re.compile(r'(?:^|[,;\s])(?:г\.?\s*москва|москва\s+г\b|мо\s*,)')
+_REGION_SPB_RE = re.compile(r'(?:^|[,;\s])(?:г\.?\s*санкт-петербург|санкт-петербург\s+г\b|спб\b)')
+
+
+def extract_region_key(addr: str, street_col: str = "") -> str:
+    """
+    Extracts canonical Russian federal subject key from explicit regional markers in address.
+    Merges Moscow+MO ('мск_мо'), SPb+LO ('спб_ло'), Crimea+Sevastopol ('крым'), DNR/LNR variants.
+    Never matches street names like 'Московское ш.' or 'Калужская ул.'.
+    """
+    for src in (addr, street_col):
+        t = normalize_text(src)
+        if not t:
+            continue
+        m = _REGION_OBL_RE.search(t)
+        if m:
+            r = m.group(1)[:6]
+            if r == 'москов':
+                return 'мск_мо'
+            if r == 'ленинг':
+                return 'спб_ло'
+            return r
+        m2 = _REGION_RESP_RE.search(t)
+        if m2:
+            r = m2.group(1)[:6]
+            if r in ('днр', 'донецк'):
+                return 'днр'
+            if r in ('лнр', 'луганс'):
+                return 'лнр'
+            if r in ('крым', 'севаст'):
+                return 'крым'
+            if r in ('осети', 'алани'):
+                return 'осетия'
+            if r in ('башкор', 'башкир'):
+                return 'башкир'
+            if r in ('якути', 'саха'):
+                return 'саха'
+            if r in ('хмао', 'югра'):
+                return 'хмао'
+            if r.startswith('чуваш'):
+                return 'чуваш'
+            if r in ('чеченс', 'чечн'):
+                return 'чечня'
+            return r
+        if _REGION_MSK_RE.search(t):
+            return 'мск_мо'
+        if _REGION_SPB_RE.search(t):
+            return 'спб_ло'
+    return ""
+
 
 def normalize_text(text: str) -> str:
     """Basic text normalization: lowercase, 'ё'->'е', uniform whitespace."""
@@ -455,6 +584,8 @@ def extract_house_components(addr: str) -> Tuple[str, str]:
 
     # Strip trailing apartment column in 1C/KLADR CSV exports ('Лесная ул,4,,52' -> 'Лесная ул,4')
     t = _CSV_APT_TAIL_RE.sub(r'\1', t)
+    # Convert 1C/KLADR CSV korpus column ('Горького ул, 97, 1,' -> 'Горького ул, 97 корп 1')
+    t = _CSV_KORP_TAIL_RE.sub(r'\1 корп \2', t)
 
     # Mask km phrases (e.g. "7-й км", "24 км", "км 18") so kilometer numbers are not mistaken for house numbers
     t = _KM_MASK_RE.sub(' ', t)
@@ -532,6 +663,7 @@ NON_ALPHA_CODE_NOISE = {
     'опт', 'розница', 'склад', 'рынок', 'долг', 'нал', 'упд', 'ртт',
     'магазин', 'сельмаг', 'колосок', 'продукты', 'аптека', 'весна',
     'универсам', 'гастроном', 'палатка', 'киоск', 'ларек',
+    'закрыт', 'закрыта', 'закрыто', 'закр', 'реконструкция',
 }
 GENERIC_STORE_PREFIXES = {
     'дискаунтер', 'гипермаркет', 'супермаркет', 'магазин', 'маг', 'тт',
@@ -593,44 +725,66 @@ def extract_store_code(
     if m_paren:
         raw_code = m_paren.group(1)
         if any(c.isdigit() for c in raw_code) or (
-            allow_alpha and raw_code.lower() not in NON_ALPHA_CODE_NOISE
+            allow_alpha
+            and len(raw_code) >= 2
+            and raw_code.isupper()
+            and raw_code.lower() not in NON_ALPHA_CODE_NOISE
         ):
             return _format_store_code(raw_code, distributor)
 
     # 3. Known chain prefixes followed by explicit separator or digits:
-    # e.g. 'Дикси ДИКСИ-78510', 'ДИКСИ-47122', 'МЕТРО 52', 'Ашан 25', 'Лента 8', 'Лента611'
+    # e.g. 'Дикси ДИКСИ-78510', 'ДИКСИ-47122', 'МЕТРО 52', 'Ашан 25', 'Лента 8', 'Лента611', 'Дискаунтер_HAOK'
     m_pref = _SC_PREF_RE.search(t_clean)
     if m_pref:
         prefix, raw_code = m_pref.group(1).lower(), m_pref.group(2)
         if raw_code.lower() not in {'ооо', 'рц', 'ао', 'зао'}:
             has_digit = any(c.isdigit() for c in raw_code)
+            is_upper_latin_code = len(raw_code) == 4 and raw_code.isascii() and raw_code.isupper()
             if has_digit or (
                 allow_alpha
-                and prefix not in GENERIC_STORE_PREFIXES
+                and len(raw_code) >= 2
+                and raw_code.isupper()
                 and raw_code.lower() not in NON_ALPHA_CODE_NOISE
+                and (prefix not in GENERIC_STORE_PREFIXES or is_upper_latin_code)
             ):
                 return _format_store_code(raw_code, distributor)
+
+    # 3b. Metro Cash & Carry masters with city between prefix and 1-3 digit code (e.g. 'МЕТРО Уфа 27', 'МЕТРО Москва 18')
+    if not strict_regular:
+        m_metro = _SC_METRO_CITY_RE.search(t_clean)
+        if m_metro:
+            return _format_store_code(m_metro.group(1), distributor)
 
     # 4. Pure code: 1 to 7 alphanumeric characters (e.g. '1', '36', '5268', '548', '363H', 'HA3A', '204', 'ЯРС')
     if _SC_PURE_RE.match(t_clean):
         if any(c.isdigit() for c in t_clean) or (allow_alpha and t_clean.lower() not in NON_ALPHA_CODE_NOISE):
             return _format_store_code(t_clean, distributor)
 
-    # 5. Digits/code followed by chain name: e.g. '77531 Дикси'
+    # 5. Digits/code followed by chain name: e.g. '77531 Дикси', '5024-Пятерочка г. Москва'
     m_trail = _SC_TRAIL_RE.search(t_clean)
     if m_trail:
         raw_code = m_trail.group(1)
-        if any(c.isdigit() for c in raw_code) or (allow_alpha and raw_code.lower() not in NON_ALPHA_CODE_NOISE):
+        if any(c.isdigit() for c in raw_code) or (
+            allow_alpha
+            and len(raw_code) >= 2
+            and raw_code.isupper()
+            and raw_code.lower() not in NON_ALPHA_CODE_NOISE
+        ):
             return _format_store_code(raw_code, distributor)
 
     # 6. Alphanumeric store codes in mixed text (e.g. H085, 304S, 31Y6, E231)
-    # Disabled for regular distributors so house numbers ('д. 116', 'Гагарина 114', 'Винника 35Д') are never mistaken for codes
+    # Disabled for regular distributors so house numbers ('д. 116', 'Гагарина 114', 'Винника 35Д') are never mistaken for codes;
+    # for regular distributors, still capture explicit uppercase brand/dock codes like 'ГИП50' / 'ГИП60'.
     if not strict_regular:
         m_code = _SC_MIXED_RE.search(t_clean)
         if m_code:
             raw_code = m_code.group(1)
             if any(c.isdigit() for c in raw_code):
                 return _format_store_code(raw_code, distributor)
+    else:
+        for m_bn in _SC_BRAND_NUM_RE.finditer(t_clean):
+            if m_bn.group(1).lower() not in _SC_BRAND_NUM_STOP:
+                return _format_store_code(m_bn.group(0), distributor)
 
     return ""
 
@@ -651,6 +805,8 @@ def clean_store_name(name: str, strip_leading_id: bool = False) -> str:
     t = str(name).lower().replace("ё", "е")
     if strip_leading_id:
         t = _strip_leading_accounting_id(t)
+    # Separate 6-digit postal codes glued directly to preceding letters (e.g. 'ИП628606', 'физ.лицо454139', 'ПО623842')
+    t = _GLUED_POSTAL_SPLIT_RE.sub(' ', t)
     # Remove leading country prefix 'РФ ...'
     t = _CLEAN_RF_RE.sub(' ', t)
     # Remove delivery/status annotations
@@ -659,6 +815,7 @@ def clean_store_name(name: str, strip_leading_id: bool = False) -> str:
     t = _CLEAN_IP_FULL_RE.sub(' ', t)
     t = _CLEAN_OOO_FULL_RE.sub(' ', t)
     t = _CLEAN_TD_FULL_RE.sub(' ', t)
+    t = _CLEAN_FIZ_LITSO_RE.sub(' ', t)
     t = _CLEAN_PCT_PO_RE.sub(' ', t)
     t = _CLEAN_PO_RE.sub(' ', t)
     t = _CLEAN_UPD_RASX_RE.sub(' ', t)

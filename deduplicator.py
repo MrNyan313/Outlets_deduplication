@@ -7,6 +7,10 @@ from rapidfuzz import fuzz
 
 from config import (
     NATIONAL_NETWORKS,
+    TANDER_DISTRIBUTOR,
+    OKEY_DISTRIBUTOR,
+    AUCHAN_DISTRIBUTOR,
+    DROGERI_DISTRIBUTOR,
     STRICT_SUBNETWORK_DISTRIBUTORS,
     CODE_AND_SUBNETWORK_DISTRIBUTORS,
     CODE_BASED_NETWORKS,
@@ -26,12 +30,15 @@ from normalizer import (
     extract_address_details,
     extract_address_details_full,
     extract_house_components,
+    extract_region_key,
     get_address_blocking_keys,
     extract_store_code,
     extract_leading_accounting_id,
     clean_store_name,
     normalize_text,
     extract_detskiy_mir_format,
+    extract_drogeri_code,
+    extract_street_type,
     extract_km,
     stem_street_token,
     extract_fio_surname_patronymic,
@@ -108,21 +115,56 @@ def filter_valid_rows(rows: List[tuple], col_indices: Dict[str, int]) -> Tuple[L
     return valid_rows, skipped
 
 
+def filter_tander_unset_subnetwork(rows: List[tuple], col_indices: Dict[str, int]) -> Tuple[List[tuple], int]:
+    """
+    Filters out distributor rows (IsVendor=0) of ТАНДЕР АО (take-off) с 01.04.2018
+    whose Подсеть is '[not set]' or empty, removing them from deduplication altogether.
+    Returns: (kept_rows, filtered_count).
+    """
+    iv_idx = col_indices['IsVendor']
+    dist_idx = col_indices['Дистрибьютор']
+    sub_idx = col_indices.get('Подсеть')
+    if sub_idx is None:
+        return rows, 0
+    kept: List[tuple] = []
+    filtered_cnt = 0
+    for row in rows:
+        if str(row[iv_idx]).strip() == '0':
+            d = str(row[dist_idx]).strip() if row[dist_idx] is not None else ""
+            if d == TANDER_DISTRIBUTOR:
+                sub = str(row[sub_idx]).strip() if row[sub_idx] is not None else ""
+                if not sub or sub.lower() in ('[not set]', 'none'):
+                    filtered_cnt += 1
+                    continue
+        kept.append(row)
+    return kept, filtered_cnt
+
+
 def filter_inactive_national_masters(rows: List[tuple], col_indices: Dict[str, int]) -> Tuple[List[tuple], int]:
     """
     Pre-filters national-network coverage points (IsVendor=1) whose national networks have ZERO
     distributor rows (IsVendor=0) in the current input file.
-    If the input file contains even ONE distributor row of a national network, all coverage points
+    If the input file contains even ONE distributor row of a national network (including
+    ОКЕЙ ООО (take off) rows routed to ГИПЕРГЛОБУС via Подсеть='Ru_Globus'), all coverage points
     of that network are automatically kept.
     """
     iv_idx = col_indices['IsVendor']
     dist_idx = col_indices['Дистрибьютор']
+    sub_idx = col_indices.get('Подсеть')
     active_distributors = set()
     for row in rows:
         if str(row[iv_idx]).strip() == '0':
             d = str(row[dist_idx]).strip() if row[dist_idx] is not None else ""
             if d:
-                active_distributors.add(d)
+                if (
+                    d == OKEY_DISTRIBUTOR
+                    and sub_idx is not None
+                    and sub_idx < len(row)
+                    and normalize_text(str(row[sub_idx] or "")) == "ru_globus"
+                ):
+                    active_distributors.add(GLOBUS_DISTRIBUTOR)
+                else:
+                    active_distributors.add(d)
 
     kept: List[tuple] = []
     skipped_cnt = 0
@@ -206,6 +248,7 @@ class OutletRecord:
         'full_house',
         'city',
         'settlements',
+        'region',
         'street_tokens',
         'store_code',
         'leading_id',
@@ -216,6 +259,10 @@ class OutletRecord:
         'globus_code',
         'is_globus_short',
         'dm_format',
+        'drogeri_code',
+        'street_type',
+        'drogeri_stems',
+        'drogeri_ambiguous_addr',
         'km',
         'allowed_distributors',
         'fio_key',
@@ -234,7 +281,18 @@ class OutletRecord:
         vendor_val = str(raw_row[col_indices['IsVendor']]).strip()
         self.is_vendor = 1 if vendor_val == '1' else 0
 
+        if 'Подсеть' in col_indices:
+            sub_val = raw_row[col_indices['Подсеть']]
+            self.subnetwork = str(sub_val).strip() if (sub_val is not None and str(sub_val) != 'None') else ""
+        else:
+            self.subnetwork = ""
+
         self.distributor = str(raw_row[col_indices['Дистрибьютор']]).strip()
+        # Route ОКЕЙ ООО (take off) distributor rows tagged Подсеть='Ru_Globus' into ГИПЕРГЛОБУС
+        # (raw_row keeps the original distributor string untouched for output)
+        if not self.is_vendor and self.distributor == OKEY_DISTRIBUTOR and normalize_text(self.subnetwork) == "ru_globus":
+            self.distributor = GLOBUS_DISTRIBUTOR
+
         self.is_national = self.distributor in NATIONAL_NETWORKS
         self.allowed_distributors = {d.strip() for d in self.distributor.split(';') if d.strip()}
         self.is_national_master = bool(self.is_vendor and (self.allowed_distributors & NATIONAL_NETWORKS))
@@ -246,18 +304,13 @@ class OutletRecord:
         else:
             self.legal_name = ""
 
-        if 'Подсеть' in col_indices:
-            sub_val = raw_row[col_indices['Подсеть']]
-            self.subnetwork = str(sub_val).strip() if (sub_val is not None and str(sub_val) != 'None') else ""
-        else:
-            self.subnetwork = ""
-
         # Pre-extracted features from primary address
         base_h, full_h, city, street_tokens, settlements = extract_address_details_full(self.address)
         self.base_house = base_h
         self.full_house = full_h
         self.city = city
         self.settlements = settlements
+        self.region = extract_region_key(self.address)
         self.street_tokens = street_tokens
 
         # Fallback to Street column if available and primary address was incomplete
@@ -299,22 +352,52 @@ class OutletRecord:
             strict_regular=not has_national,
         )
         self.leading_id = "" if has_national else extract_leading_accounting_id(self.name)
-        self.clean_name = clean_store_name(self.name, strip_leading_id=not has_national)
+
+        # Strip embedded/glued address suffix from Name for regular distributors
+        # (e.g. ОПТПРОМ 'Дачкин С.В. ИП624162, Свердловская обл...', 'Корюкова Н.В ИПСвердловская обл...',
+        #  'Бурхонова Ш.М. ИП628606, ХМАО - Югра АО...') so glued address tails never break precision or recall.
+        name_for_clean = self.name
+        if not has_national and self.address and self.name:
+            norm_n = normalize_text(self.name)
+            norm_a = normalize_text(self.address)
+            cut_pos = -1
+            if len(norm_a) >= 12:
+                idx = norm_n.find(norm_a[:12])
+                if idx >= 3:
+                    cut_pos = idx
+            if cut_pos < 0 and len(norm_a) >= 6 and norm_a[:6].isdigit():
+                postal6 = norm_a[:6]
+                idx = norm_n.find(f"{postal6},")
+                if idx < 0:
+                    m_gl = re.search(rf'(?<=[а-яa-z]){postal6}\b', norm_n)
+                    if m_gl:
+                        idx = m_gl.start()
+                if idx >= 3:
+                    cut_pos = idx
+            if cut_pos >= 3:
+                prefix_part = norm_n[:cut_pos].strip(" ,;:-/")
+                if sum(1 for ch in prefix_part if ch.isalpha()) >= 3:
+                    name_for_clean = prefix_part
+
+        self.clean_name = clean_store_name(name_for_clean, strip_leading_id=not has_national)
         self.fio_key: Optional[Tuple[str, str]] = (
-            None if has_national else extract_fio_surname_patronymic(self.name)
+            None if has_national else extract_fio_surname_patronymic(name_for_clean)
         )
-        self.fio_tokens = set() if has_national else extract_fio_tokens(self.name)
+        self.fio_tokens = set() if has_national else extract_fio_tokens(name_for_clean)
         self.market_units = {} if has_national else extract_market_units(f"{self.name} {self.address}")
 
         # Normalize Юридическое название and drop obvious self-distributor/generic/copied-signboard placeholders
         self.clean_legal = ""
         self.legal_fio_key: Optional[Tuple[str, str]] = None
         if not has_national and self.legal_name:
-            cl = clean_store_name(self.legal_name, strip_leading_id=False)
+            leg_for_clean = self.legal_name
+            if normalize_text(self.legal_name) == normalize_text(self.name) and name_for_clean != self.name:
+                leg_for_clean = name_for_clean
+            cl = clean_store_name(leg_for_clean, strip_leading_id=False)
             norm_addr = normalize_text(self.address)
             norm_leg = normalize_text(self.legal_name)
             norm_name = normalize_text(self.name)
-            cand_fio = extract_fio_surname_patronymic(self.legal_name)
+            cand_fio = extract_fio_surname_patronymic(leg_for_clean)
             is_copied_signboard = (
                 norm_leg == norm_name
                 and cand_fio is None
@@ -339,14 +422,37 @@ class OutletRecord:
                     self.clean_legal = cl
                     self.legal_fio_key = cand_fio
         self.dm_format: str = ""
-        if self.distributor == DETSKIY_MIR_DISTRIBUTOR:
+        if self.distributor == DETSKIY_MIR_DISTRIBUTOR or (
+            self.is_vendor
+            and DETSKIY_MIR_DISTRIBUTOR in self.allowed_distributors
+            and (self.subnetwork == "Ru_Детский мир" or "детский мир" in self.name.lower())
+        ):
             self.dm_format = extract_detskiy_mir_format(self.name)
 
         self.globus_code: Optional[str] = None
         self.is_globus_short: bool = False
-        if self.distributor == GLOBUS_DISTRIBUTOR:
+        if self.distributor == GLOBUS_DISTRIBUTOR or (
+            self.is_vendor
+            and GLOBUS_DISTRIBUTOR in self.allowed_distributors
+            and (normalize_text(self.subnetwork) == "ru_globus" or "глобус" in self.name.lower())
+        ):
             self.globus_code = get_globus_location_code(self.name, self.address, street_col_val)
             self.is_globus_short = is_globus_short_record(self.name, self.address, street_col_val, self.base_house)
+
+        self.drogeri_code: str = ""
+        self.street_type: str = ""
+        self.drogeri_stems: frozenset = frozenset()
+        self.drogeri_ambiguous_addr: bool = False
+        if self.distributor == DROGERI_DISTRIBUTOR or (
+            self.is_vendor and DROGERI_DISTRIBUTOR in self.allowed_distributors
+        ):
+            self.drogeri_code = extract_drogeri_code(self.name)
+            self.street_type = extract_street_type(self.address)
+            if not self.street_type and street_col_val and street_col_val != "None":
+                self.street_type = extract_street_type(street_col_val)
+            self.drogeri_stems = frozenset(
+                st_stem for st_stem in (stem_street_token(s) for s in self.street_tokens) if st_stem
+            )
 
         if self.distributor == GLOBUS_DISTRIBUTOR:
             keys = []
@@ -379,12 +485,33 @@ class OutletRecord:
             if len(self.clean_name.split()) >= 2:
                 keys.append((f"name_{self.distributor}_{self.clean_name}", "name"))
             self.blocking_keys = keys
+        elif self.distributor == DROGERI_DISTRIBUTOR:
+            # Hybrid blocking for ДРОГЕРИ РИТЕЙЛ ООО (Улыбка Радуги / Альпари):
+            # Pass 1 by integer code without leading zeros; Pass 2 by full stemmed street + house
+            keys = []
+            if self.drogeri_code:
+                keys.append((f"drog_code_{self.drogeri_code}", "drog_code"))
+            if self.base_house and self.base_house != "б/н" and self.drogeri_stems:
+                stems_key = "_".join(sorted(self.drogeri_stems))
+                keys.append((f"drog_addr_{stems_key}_{self.base_house}", "drog_addr"))
+            self.blocking_keys = keys
         elif self.distributor in CODE_BASED_NETWORKS:
-            # Code-based networks only match by store code!
+            # Code-based networks match by store code (+ geo fallback keys for Auchan code-less coverage points)
+            keys = []
             if self.store_code:
-                self.blocking_keys = [(f"code_{self.distributor}_{self.store_code}", "code")]
-            else:
-                self.blocking_keys = []
+                keys.append((f"code_{self.distributor}_{self.store_code}", "code"))
+            if self.distributor == AUCHAN_DISTRIBUTOR:
+                for k, v in get_address_blocking_keys(
+                    raw_addr=self.address,
+                    store_name=self.name,
+                    base_house=self.base_house,
+                    city=self.city,
+                    street_tokens=self.street_tokens,
+                    store_code="",
+                    km=self.km,
+                ):
+                    keys.append((f"auchan_geo_{k}_{v}", "auchan_geo"))
+            self.blocking_keys = keys
         elif self.distributor in CODE_AND_SUBNETWORK_DISTRIBUTORS:
             # Matches strictly by Store Code + Subnetwork (e.g. Перекресток)
             clean_sub = normalize_text(self.subnetwork)
@@ -421,6 +548,12 @@ class OutletRecord:
                         km=self.km,
                     ):
                         keys.append((f"dm_{fmt}_{k}", v))
+            if DROGERI_DISTRIBUTOR in self.allowed_distributors:
+                if self.drogeri_code:
+                    keys.append((f"drog_code_{self.drogeri_code}", "drog_code"))
+                if self.base_house and self.base_house != "б/н" and self.drogeri_stems:
+                    stems_key = "_".join(sorted(self.drogeri_stems))
+                    keys.append((f"drog_addr_{stems_key}_{self.base_house}", "drog_addr"))
             if self.store_code:
                 for net in CODE_BASED_NETWORKS:
                     if net in self.allowed_distributors:
@@ -428,6 +561,17 @@ class OutletRecord:
                         if net in PAD_3DIGIT_CODE_NETWORKS and c.isdigit() and len(c) in (1, 2):
                             c = c.zfill(3)
                         keys.append((f"code_{net}_{c}", "code"))
+            elif AUCHAN_DISTRIBUTOR in self.allowed_distributors:
+                for k, v in get_address_blocking_keys(
+                    raw_addr=self.address,
+                    store_name=self.name,
+                    base_house=self.base_house,
+                    city=self.city,
+                    street_tokens=self.street_tokens,
+                    store_code="",
+                    km=self.km,
+                ):
+                    keys.append((f"auchan_geo_{k}_{v}", "auchan_geo"))
             clean_sub = normalize_text(self.subnetwork)
             if self.store_code and clean_sub:
                 for dist in CODE_AND_SUBNETWORK_DISTRIBUTORS:
@@ -609,6 +753,79 @@ def _is_fio_missing_patronymic_match(outlet1: OutletRecord, outlet2: OutletRecor
     )
 
 
+def _has_code_network_region_conflict(outlet1: OutletRecord, outlet2: OutletRecord, code: str) -> bool:
+    """
+    Detects genuine cross-region store code collisions in CODE_BASED_NETWORKS
+    (e.g. reused 4-digit/alnum X5 codes across different oblasts: '4852-Пятерочка' in МО vs 'Пятёрочка 4852' in Челябинск).
+    Guards against oblast typos on the same store (e.g. 'Звенигород' in 'Мурманская' vs 'Московская') and placeholder addresses
+    by requiring conflicting explicit regions AND non-overlapping cities AND non-overlapping streets.
+    """
+    if not outlet1.region or not outlet2.region or outlet1.region == outlet2.region:
+        return False
+    a1 = outlet1.address.lower()
+    a2 = outlet2.address.lower()
+    if len(a1) < 18 or len(a2) < 18 or code.lower() in a1 or code.lower() in a2:
+        return False
+    # If cities overlap (or sit in same border agglomeration), it's a regional typo on the same store
+    if outlet1.city and outlet2.city:
+        c1 = set(outlet1.city.split())
+        c2 = set(outlet2.city.split())
+        if (c1 & c2) or (c1 & outlet2.settlements) or (c2 & outlet1.settlements) or fuzz.token_sort_ratio(outlet1.city, outlet2.city) >= 85:
+            return False
+        for agg in BORDER_AGGLOMERATIONS:
+            if any(c in agg for c in c1) and any(c in agg for c in c2):
+                return False
+    # If streets overlap, it's a regional typo on the same physical street
+    s1 = set(outlet1.street_tokens)
+    s2 = set(outlet2.street_tokens)
+    if s1 and s2:
+        st1 = {stem_street_token(s) for s in s1}
+        st2 = {stem_street_token(s) for s in s2}
+        if (s1 & s2) or (st1 & st2) or fuzz.token_sort_ratio(' '.join(s1), ' '.join(s2)) >= 88:
+            return False
+    return True
+
+
+def _is_auchan_geo_match(outlet1: OutletRecord, outlet2: OutletRecord) -> bool:
+    """
+    Geographic fallback for Auchan coverage points that lack a numeric store code in Name
+    (e.g. 'Ашан Ижевск', 'Ашан Самара Дыбенко Космопорт', 'Ашан Белая Дача').
+    Requires matching city (or border agglomeration) AND matching street + house (or street + km).
+    """
+    if outlet1.region and outlet2.region and outlet1.region != outlet2.region:
+        return False
+    # City / agglomeration check
+    city_ok = False
+    if outlet1.city and outlet2.city:
+        c1, c2 = set(outlet1.city.split()), set(outlet2.city.split())
+        if (c1 & c2) or (c1 & outlet2.settlements) or (c2 & outlet1.settlements) or fuzz.token_sort_ratio(outlet1.city, outlet2.city) >= 65:
+            city_ok = True
+        else:
+            for agg in BORDER_AGGLOMERATIONS:
+                if any(c in agg for c in c1) and any(c in agg for c in c2):
+                    city_ok = True
+                    break
+    if not city_ok:
+        return False
+    # Street overlap check
+    s1, s2 = set(outlet1.street_tokens), set(outlet2.street_tokens)
+    st1 = {stem_street_token(s) for s in s1}
+    st2 = {stem_street_token(s) for s in s2}
+    street_ok = bool(s1 and s2 and ((s1 & s2) or (st1 & st2) or fuzz.token_sort_ratio(' '.join(s1), ' '.join(s2)) >= 75))
+    if not street_ok:
+        return False
+    # House or km match
+    has_num1 = bool(outlet1.base_house and outlet1.base_house != "б/н")
+    has_num2 = bool(outlet2.base_house and outlet2.base_house != "б/н")
+    if has_num1 and has_num2 and outlet1.base_house == outlet2.base_house:
+        house_conflict, _ = _analyze_house_match(outlet1.full_house, outlet2.full_house)
+        if not house_conflict:
+            return True
+    if outlet1.km and outlet2.km and outlet1.km == outlet2.km:
+        return True
+    return False
+
+
 def calculate_outlet_match_score(
     outlet1: OutletRecord,
     outlet2: OutletRecord
@@ -679,6 +896,54 @@ def calculate_outlet_match_score(
         if f1 != f2:
             return 0.0, False
 
+    # 0c. DROGERI RETAIL HYBRID RULE (ДРОГЕРИ РИТЕЙЛ ООО — Улыбка Радуги / Альпари):
+    # Pass 1: exact integer code match without leading zeros ('улыбка радуги0369' <-> 'Улыбка Радуги 369' / 'ЭРА take off 983')
+    # Pass 2: strict address fallback (full street stems + street type + exact full_house + unique city/code) for uncoded 'Улыбка Радуги СПБ' / 'Альпари'
+    if (
+        outlet1.distributor == DROGERI_DISTRIBUTOR
+        or outlet2.distributor == DROGERI_DISTRIBUTOR
+    ):
+        if not outlet1.is_vendor and not outlet2.is_vendor and outlet1.distributor != outlet2.distributor:
+            return 0.0, False
+        c1 = outlet1.drogeri_code
+        c2 = outlet2.drogeri_code
+        if c1 and c2:
+            if c1 != c2:
+                return 0.0, False
+            if _has_code_network_region_conflict(outlet1, outlet2, c1):
+                return 0.0, False
+            return 100.0, True
+        if not outlet1.is_vendor and not outlet2.is_vendor and (not outlet1.city or not outlet2.city):
+            return 0.0, False
+        has_num1 = bool(outlet1.base_house and outlet1.base_house != "б/н")
+        has_num2 = bool(outlet2.base_house and outlet2.base_house != "б/н")
+        if not (has_num1 and has_num2 and outlet1.base_house == outlet2.base_house):
+            return 0.0, False
+        house_conflict, exact_house = _analyze_house_match(outlet1.full_house, outlet2.full_house)
+        if house_conflict or not exact_house:
+            return 0.0, False
+        if not (outlet1.drogeri_stems and outlet2.drogeri_stems and outlet1.drogeri_stems == outlet2.drogeri_stems):
+            return 0.0, False
+        if outlet1.street_type and outlet2.street_type and outlet1.street_type != outlet2.street_type:
+            return 0.0, False
+        if outlet1.city and outlet2.city:
+            c_set1, c_set2 = set(outlet1.city.split()), set(outlet2.city.split())
+            city_ok = bool(
+                (c_set1 & c_set2)
+                or (c_set1 & outlet2.settlements)
+                or (c_set2 & outlet1.settlements)
+                or fuzz.token_sort_ratio(outlet1.city, outlet2.city) >= 65
+            )
+            if not city_ok:
+                for agg in BORDER_AGGLOMERATIONS:
+                    if any(c in agg for c in c_set1) and any(c in agg for c in c_set2):
+                        city_ok = True
+                        break
+            return (100.0, True) if city_ok else (0.0, False)
+        if outlet1.drogeri_ambiguous_addr or outlet2.drogeri_ambiguous_addr:
+            return 0.0, False
+        return 85.0, False
+
     # 0. STRICT NAME + SUBNETWORK RULE for STRICT_SUBNETWORK_DISTRIBUTORS (ТАНДЕР)
     # Outlets match IF AND ONLY IF both Name and Подсеть match identically!
     if (
@@ -711,8 +976,9 @@ def calculate_outlet_match_score(
             return 100.0, True
         return 0.0, False
 
-    # 2. CODE-BASED NETWORKS RULE (Атак, Ашан, Дикси, Лента, Метро, Пятёрочка, СОЮЗ СВ. ИОАННА ВОИНА)
-    # Outlets match IF AND ONLY IF store codes match identically!
+    # 2. CODE-BASED NETWORKS RULE (Атак, Ашан, Дикси, Дикси ОНЛАЙН, Лента, Метро, Пятёрочка, СОЮЗ СВ. ИОАННА ВОИНА)
+    # Outlets match by store code (guarded against cross-region reused-code collisions),
+    # with a strict geographic fallback for code-less Auchan coverage points.
     if (
         outlet1.distributor in CODE_BASED_NETWORKS
         or outlet2.distributor in CODE_BASED_NETWORKS
@@ -728,7 +994,17 @@ def calculate_outlet_match_score(
             if c2.isdigit() and len(c2) in (1, 2):
                 c2 = c2.zfill(3)
         if c1 and c2 and c1 == c2:
+            if _has_code_network_region_conflict(outlet1, outlet2, c1):
+                return 0.0, False
             return 100.0, True
+        # Geographic fallback for code-less Auchan coverage points (e.g. 'Ашан Ижевск' vs '(057) IZHEVSK')
+        if (
+            outlet1.is_vendor != outlet2.is_vendor
+            and (outlet1.distributor == AUCHAN_DISTRIBUTOR or outlet2.distributor == AUCHAN_DISTRIBUTOR)
+        ):
+            vendor_pt = outlet1 if outlet1.is_vendor else outlet2
+            if not vendor_pt.store_code and _is_auchan_geo_match(outlet1, outlet2):
+                return 100.0, True
         return 0.0, False
 
     # 2. HARD RULE for other networks: If both outlets have store codes and they CONFLICT, they are different!
@@ -872,15 +1148,12 @@ def calculate_outlet_match_score(
         if not (has_real_city and has_real_street):
             code_match = False
 
-    # Market stall / warehouse / container unit conflict guard (e.g. 'Викалина 3 ряд 38 склад' vs 'ряд 3 склад 22')
-    if not is_national and outlet1.market_units and outlet2.market_units:
-        f1 = outlet1.fio_key or outlet1.legal_fio_key
-        f2 = outlet2.fio_key or outlet2.legal_fio_key
-        same_person = bool(f1 and f1 == f2)
-        if not same_person and not leading_id_match:
-            for u_type in outlet1.market_units.keys() & outlet2.market_units.keys():
-                if outlet1.market_units[u_type].isdisjoint(outlet2.market_units[u_type]):
-                    return 0.0, False
+    # Market stall / warehouse / container / pavilion unit conflict guard
+    # (e.g. 'Викалина 3 ряд 38 склад' vs 'ряд 3 склад 22', 'пав. 34' vs 'пав. 50', 'сек 701' vs 'сек 116')
+    if not is_national and outlet1.market_units and outlet2.market_units and not leading_id_match:
+        for u_type in outlet1.market_units.keys() & outlet2.market_units.keys():
+            if outlet1.market_units[u_type].isdisjoint(outlet2.market_units[u_type]):
+                return 0.0, False
 
     if code_match or leading_id_match:
         score = 100.0
@@ -905,6 +1178,10 @@ def calculate_outlet_match_score(
                 c_parts = [p for p in _FIO_SPLIT_RE.split(o.city) if p]
                 addr_words.update(c_parts)
                 city_words.update(c_parts)
+            for s_tok in o.settlements:
+                s_parts = [p for p in _FIO_SPLIT_RE.split(s_tok) if p]
+                addr_words.update(s_parts)
+                city_words.update(s_parts)
             for st in o.street_tokens:
                 addr_words.add(st)
                 if '_' in st:
@@ -1144,9 +1421,15 @@ def calculate_outlet_match_score(
                         return 0.0, False
             # Trigger rejection when BOTH names contained shared address tokens AND both have real non-address entity words left
             if (addr_in_n1 & addr_in_n2) and rem1 and rem2:
-                real_sim = fuzz.token_set_ratio(' '.join(rem1), ' '.join(rem2))
-                if real_sim < 50:
-                    return 0.0, False
+                if len(rem1) == 1 and len(rem2) == 1:
+                    # Single-word surname/entity remainder: require normalized surname equality or >= 78% char ratio
+                    # (blocks rhyming surnames like 'Макарьева' vs 'Лазарева' = 58.8% while keeping minor typos)
+                    if normalize_surname(rem1[0]) != normalize_surname(rem2[0]) and fuzz.ratio(rem1[0], rem2[0]) < 78:
+                        return 0.0, False
+                else:
+                    real_sim = fuzz.token_set_ratio(' '.join(rem1), ' '.join(rem2))
+                    if real_sim < 50:
+                        return 0.0, False
 
     # Legal-entity conflict handling (P2):
     # - If Names matched only via address/generic words (no shared non-generic signboard) and legal entities conflict -> reject
@@ -1217,12 +1500,9 @@ def _has_hard_conflict(o1: OutletRecord, o2: OutletRecord) -> bool:
             if not ((c1 & o2.settlements) or (c2 & o1.settlements)):
                 return True
     if o1.market_units and o2.market_units:
-        f1 = o1.fio_key or o1.legal_fio_key
-        f2 = o2.fio_key or o2.legal_fio_key
-        if not (f1 and f1 == f2):
-            for u_type in o1.market_units.keys() & o2.market_units.keys():
-                if o1.market_units[u_type].isdisjoint(o2.market_units[u_type]):
-                    return True
+        for u_type in o1.market_units.keys() & o2.market_units.keys():
+            if o1.market_units[u_type].isdisjoint(o2.market_units[u_type]):
+                return True
     f1 = o1.fio_key or o1.legal_fio_key
     f2 = o2.fio_key or o2.legal_fio_key
     if f1 and f2 and f1[0] != f2[0] and fuzz.ratio(f1[0], f2[0]) < 84:
@@ -1265,6 +1545,48 @@ class OutletsDeduplicator:
                 for d in recs:
                     d.clean_legal = ""
                     d.legal_fio_key = None
+
+        # Precompute address ambiguity for ДРОГЕРИ РИТЕЙЛ ООО (Pass 2 no-city address fallback):
+        # Block city-less matching whenever (street_stems, base_house) spans >1 city in v1
+        # or >1 distinct v0 store code with compatible street type.
+        drog_v1_recs = [m for m in self.master_records if DROGERI_DISTRIBUTOR in m.allowed_distributors]
+        drog_v0_recs = [d for d in self.distrib_records if d.distributor == DROGERI_DISTRIBUTOR]
+        if drog_v1_recs and drog_v0_recs:
+            drog_v1_cities: Dict[Tuple[frozenset, str], set] = defaultdict(set)
+            drog_v1_coded = set()
+            for m in drog_v1_recs:
+                if m.drogeri_code:
+                    drog_v1_coded.add(m.drogeri_code)
+                if m.base_house and m.base_house != "б/н" and m.drogeri_stems:
+                    drog_v1_cities[(m.drogeri_stems, m.base_house)].add(m.city or "?")
+
+            drog_v0_codes: Dict[Tuple[frozenset, str], set] = defaultdict(set)
+            for d in drog_v0_recs:
+                if (
+                    not d.city
+                    and d.base_house and d.base_house != "б/н"
+                    and d.drogeri_stems
+                    and (not d.drogeri_code or d.drogeri_code not in drog_v1_coded)
+                ):
+                    drog_v0_codes[(d.drogeri_stems, d.base_house)].add((d.drogeri_code, d.street_type))
+
+            for m in drog_v1_recs:
+                if m.base_house and m.base_house != "б/н" and m.drogeri_stems:
+                    if len(drog_v1_cities.get((m.drogeri_stems, m.base_house), set())) > 1:
+                        m.drogeri_ambiguous_addr = True
+
+            for d in drog_v0_recs:
+                if not d.city and d.base_house and d.base_house != "б/н" and d.drogeri_stems:
+                    key = (d.drogeri_stems, d.base_house)
+                    if len(drog_v1_cities.get(key, set())) > 1:
+                        d.drogeri_ambiguous_addr = True
+                        continue
+                    for other_code, other_stt in drog_v0_codes.get(key, set()):
+                        if other_code != d.drogeri_code and (
+                            not d.street_type or not other_stt or d.street_type == other_stt
+                        ):
+                            d.drogeri_ambiguous_addr = True
+                            break
 
     def run(self, include_similarity: bool = False) -> List[Tuple[Any, ...]]:
         """
@@ -1309,13 +1631,17 @@ class OutletsDeduplicator:
             else:
                 unmatched_distrib.append(d_rec)
 
-        # Step 2b: Attach exact regular distributor twins to their matched master group
-        # (e.g. truncated Name with cleared umbrella legal 'МАК-ИНВЕСТ' whose identical twin matched a master via real Legal)
+        # Step 2b: Attach exact regular distributor twins & same-code Auchan twins to their matched master group
         if master_matches and unmatched_distrib:
             matched_d_index: Dict[Tuple[str, str], List[Tuple[int, OutletRecord, str]]] = defaultdict(list)
+            auchan_code_to_master: Dict[str, int] = {}
             for m_idx, d_list in master_matches.items():
                 m_rec = self.master_records[m_idx]
                 if m_rec.is_national_master:
+                    if AUCHAN_DISTRIBUTOR in m_rec.allowed_distributors:
+                        for d_rec, _, _ in d_list:
+                            if d_rec.distributor == AUCHAN_DISTRIBUTOR and d_rec.store_code:
+                                auchan_code_to_master.setdefault(d_rec.store_code, m_idx)
                     continue
                 for d_rec, d_status, _ in d_list:
                     if d_rec.is_national:
@@ -1327,6 +1653,15 @@ class OutletsDeduplicator:
             still_unmatched: List[OutletRecord] = []
             for u_rec in unmatched_distrib:
                 if u_rec.is_national:
+                    if (
+                        u_rec.distributor == AUCHAN_DISTRIBUTOR
+                        and u_rec.store_code
+                        and u_rec.store_code in auchan_code_to_master
+                    ):
+                        target_m = auchan_code_to_master[u_rec.store_code]
+                        if not _has_code_network_region_conflict(u_rec, self.master_records[target_m], u_rec.store_code):
+                            master_matches[target_m].append((u_rec, STATUS_IDENTICAL, 100.0))
+                            continue
                     still_unmatched.append(u_rec)
                     continue
                 attached_m_idx: Optional[int] = None

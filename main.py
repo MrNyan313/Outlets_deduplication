@@ -15,6 +15,7 @@ from deduplicator import (
     OutletRecord,
     OutletsDeduplicator,
     filter_valid_rows,
+    filter_tander_unset_subnetwork,
     filter_inactive_national_masters,
 )
 
@@ -69,6 +70,9 @@ def main():
     if skipped_bad:
         preview = ", ".join(f"id={rid} (IsVendor={iv!r})" for rid, iv in skipped_bad[:10])
         print(f" [ВНИМАНИЕ] Отфильтровано битых строк с некорректным IsVendor: {len(skipped_bad)} ({preview})")
+    rows, skipped_tander = filter_tander_unset_subnetwork(rows, col_indices)
+    if skipped_tander:
+        print(f" [ВНИМАНИЕ] Отфильтровано ТТ дистрибьютора ТАНДЕР с Подсеть = '[not set]': {skipped_tander:,}")
     rows, skipped_nat = filter_inactive_national_masters(rows, col_indices)
     if skipped_nat:
         print(f" -> Пропущено неактивных строк покрытия федеральных сетей (отсутствуют среди IsVendor=0): {skipped_nat:,}")
