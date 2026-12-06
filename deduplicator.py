@@ -11,6 +11,7 @@ from config import (
     OKEY_DISTRIBUTOR,
     AUCHAN_DISTRIBUTOR,
     DROGERI_DISTRIBUTOR,
+    PYATEROCHKA_DISTRIBUTOR,
     STRICT_SUBNETWORK_DISTRIBUTORS,
     CODE_AND_SUBNETWORK_DISTRIBUTORS,
     CODE_BASED_NETWORKS,
@@ -263,6 +264,7 @@ class OutletRecord:
         'street_type',
         'drogeri_stems',
         'drogeri_ambiguous_addr',
+        'drogeri_has_coded_v1',
         'km',
         'allowed_distributors',
         'fio_key',
@@ -443,6 +445,7 @@ class OutletRecord:
         self.street_type: str = ""
         self.drogeri_stems: frozenset = frozenset()
         self.drogeri_ambiguous_addr: bool = False
+        self.drogeri_has_coded_v1: bool = False
         if self.distributor == DROGERI_DISTRIBUTOR or (
             self.is_vendor and DROGERI_DISTRIBUTOR in self.allowed_distributors
         ):
@@ -753,37 +756,76 @@ def _is_fio_missing_patronymic_match(outlet1: OutletRecord, outlet2: OutletRecor
     )
 
 
-def _has_code_network_region_conflict(outlet1: OutletRecord, outlet2: OutletRecord, code: str) -> bool:
+def _has_code_network_region_conflict(
+    outlet1: OutletRecord,
+    outlet2: OutletRecord,
+    code: str,
+    allow_same_region_city_conflict: bool = False,
+) -> bool:
     """
-    Detects genuine cross-region store code collisions in CODE_BASED_NETWORKS
-    (e.g. reused 4-digit/alnum X5 codes across different oblasts: '4852-Пятерочка' in МО vs 'Пятёрочка 4852' in Челябинск).
-    Guards against oblast typos on the same store (e.g. 'Звенигород' in 'Мурманская' vs 'Московская') and placeholder addresses
-    by requiring conflicting explicit regions AND non-overlapping cities AND non-overlapping streets.
+    Detects genuine reused-code / homonym collisions in CODE_BASED_NETWORKS and ТАНДЕР
+    using AccountingSystemAddress ONLY (never the KLADR Street column).
+    - Cross-region: conflicting explicit regions AND non-overlapping cities/settlements AND non-overlapping streets.
+    - Same-region (enabled for ПЯТЁРОЧКА): distinct non-overlapping cities/settlements (not substrings in raw address
+      and not in BORDER_AGGLOMERATIONS) AND strictly non-overlapping streets.
     """
-    if not outlet1.region or not outlet2.region or outlet1.region == outlet2.region:
+    a1 = outlet1.address.lower().replace("ё", "е")
+    a2 = outlet2.address.lower().replace("ё", "е")
+    if len(a1) < 18 or len(a2) < 18 or (code and (code.lower() in a1 or code.lower() in a2)):
         return False
-    a1 = outlet1.address.lower()
-    a2 = outlet2.address.lower()
-    if len(a1) < 18 or len(a2) < 18 or code.lower() in a1 or code.lower() in a2:
-        return False
-    # If cities overlap (or sit in same border agglomeration), it's a regional typo on the same store
-    if outlet1.city and outlet2.city:
-        c1 = set(outlet1.city.split())
-        c2 = set(outlet2.city.split())
-        if (c1 & c2) or (c1 & outlet2.settlements) or (c2 & outlet1.settlements) or fuzz.token_sort_ratio(outlet1.city, outlet2.city) >= 85:
-            return False
-        for agg in BORDER_AGGLOMERATIONS:
-            if any(c in agg for c in c1) and any(c in agg for c in c2):
-                return False
-    # If streets overlap, it's a regional typo on the same physical street
+
+    c1 = set(outlet1.city.split()) if outlet1.city else set()
+    c2 = set(outlet2.city.split()) if outlet2.city else set()
     s1 = set(outlet1.street_tokens)
     s2 = set(outlet2.street_tokens)
-    if s1 and s2:
-        st1 = {stem_street_token(s) for s in s1}
-        st2 = {stem_street_token(s) for s in s2}
-        if (s1 & s2) or (st1 & st2) or fuzz.token_sort_ratio(' '.join(s1), ' '.join(s2)) >= 88:
+    st1 = {stem_street_token(s) for s in s1 if stem_street_token(s)}
+    st2 = {stem_street_token(s) for s in s2 if stem_street_token(s)}
+
+    def _cities_compatible(fuzzy_thresh: int) -> bool:
+        if not (outlet1.city and outlet2.city):
             return False
-    return True
+        if (
+            (c1 & c2)
+            or (c1 & outlet2.settlements)
+            or (c2 & outlet1.settlements)
+            or (outlet1.settlements & outlet2.settlements)
+            or outlet1.city in a2
+            or outlet2.city in a1
+            or fuzz.token_sort_ratio(outlet1.city, outlet2.city) >= fuzzy_thresh
+        ):
+            return True
+        for agg in BORDER_AGGLOMERATIONS:
+            if any(c in agg for c in c1) and any(c in agg for c in c2):
+                return True
+        return False
+
+    def _streets_compatible(fuzzy_thresh: int) -> bool:
+        if not (s1 and s2):
+            return False
+        if (
+            (s1 & s2)
+            or (st1 & st2)
+            or fuzz.token_sort_ratio(' '.join(s1), ' '.join(s2)) >= fuzzy_thresh
+        ):
+            return True
+        if any(len(st) >= 4 and st in a2 for st in st1) or any(len(st) >= 4 and st in a1 for st in st2):
+            return True
+        return False
+
+    # 1. Explicit cross-region conflict (all code-based networks + ТАНДЕР)
+    if outlet1.region and outlet2.region and outlet1.region != outlet2.region:
+        if _cities_compatible(85):
+            return False
+        if _streets_compatible(88):
+            return False
+        return True
+
+    # 2. Same-region / one-sided-region reused-code collision (ПЯТЁРОЧКА: e.g. Ногинск vs Климовск)
+    if allow_same_region_city_conflict and outlet1.city and outlet2.city and s1 and s2:
+        if not _cities_compatible(70) and not _streets_compatible(75):
+            return True
+
+    return False
 
 
 def _is_auchan_geo_match(outlet1: OutletRecord, outlet2: OutletRecord) -> bool:
@@ -913,6 +955,10 @@ def calculate_outlet_match_score(
             if _has_code_network_region_conflict(outlet1, outlet2, c1):
                 return 0.0, False
             return 100.0, True
+        if (not outlet1.is_vendor and outlet1.drogeri_has_coded_v1) or (
+            not outlet2.is_vendor and outlet2.drogeri_has_coded_v1
+        ):
+            return 0.0, False
         if not outlet1.is_vendor and not outlet2.is_vendor and (not outlet1.city or not outlet2.city):
             return 0.0, False
         has_num1 = bool(outlet1.base_house and outlet1.base_house != "б/н")
@@ -942,10 +988,13 @@ def calculate_outlet_match_score(
             return (100.0, True) if city_ok else (0.0, False)
         if outlet1.drogeri_ambiguous_addr or outlet2.drogeri_ambiguous_addr:
             return 0.0, False
+        vendor_pt = outlet1 if outlet1.is_vendor else (outlet2 if outlet2.is_vendor else None)
+        if vendor_pt is not None and re.search(r'\bспб\b', vendor_pt.name.lower()):
+            return 100.0, True
         return 85.0, False
 
     # 0. STRICT NAME + SUBNETWORK RULE for STRICT_SUBNETWORK_DISTRIBUTORS (ТАНДЕР)
-    # Outlets match IF AND ONLY IF both Name and Подсеть match identically!
+    # Outlets match IF AND ONLY IF both Name and Подсеть match identically (guarded against cross-region homonyms)!
     if (
         outlet1.distributor in STRICT_SUBNETWORK_DISTRIBUTORS
         or outlet2.distributor in STRICT_SUBNETWORK_DISTRIBUTORS
@@ -957,6 +1006,8 @@ def calculate_outlet_match_score(
         s1 = normalize_text(outlet1.subnetwork)
         s2 = normalize_text(outlet2.subnetwork)
         if n1 and s1 and n1 == n2 and s1 == s2:
+            if _has_code_network_region_conflict(outlet1, outlet2, n1):
+                return 0.0, False
             return 100.0, True
         return 0.0, False
 
@@ -994,7 +1045,11 @@ def calculate_outlet_match_score(
             if c2.isdigit() and len(c2) in (1, 2):
                 c2 = c2.zfill(3)
         if c1 and c2 and c1 == c2:
-            if _has_code_network_region_conflict(outlet1, outlet2, c1):
+            is_p5 = (
+                outlet1.distributor == PYATEROCHKA_DISTRIBUTOR
+                or outlet2.distributor == PYATEROCHKA_DISTRIBUTOR
+            )
+            if _has_code_network_region_conflict(outlet1, outlet2, c1, allow_same_region_city_conflict=is_p5):
                 return 0.0, False
             return 100.0, True
         # Geographic fallback for code-less Auchan coverage points (e.g. 'Ашан Ижевск' vs '(057) IZHEVSK')
@@ -1014,6 +1069,23 @@ def calculate_outlet_match_score(
     # 2. Geographic checks: outlets must be at the same physical location
     # KM check: if both outlets have explicit km markers and they conflict (e.g. 7-й км vs 24-й км), reject!
     if outlet1.km and outlet2.km and outlet1.km != outlet2.km:
+        return 0.0, False
+
+    # Region guard for regular distributors when city extraction is missing on either side
+    # (only when both sides have real address tokens, preserving single-location region-only stubs)
+    if (
+        not (outlet1.is_national or outlet2.is_national)
+        and outlet1.region and outlet2.region
+        and outlet1.region != outlet2.region
+        and (not outlet1.city or not outlet2.city)
+        and (
+            (outlet1.street_tokens and outlet2.street_tokens)
+            or (
+                outlet1.base_house and outlet1.base_house != "б/н"
+                and outlet2.base_house and outlet2.base_house != "б/н"
+            )
+        )
+    ):
         return 0.0, False
 
     # 2a. House check: If both outlets have explicit house numbers (neither is "б/н"),
@@ -1328,6 +1400,17 @@ def calculate_outlet_match_score(
                     s_cross = fuzz.token_sort_ratio(l1, rem2_str) if rem2_str else 0.0
                     s_full = fuzz.token_sort_ratio(l1, name2)
                     best_leg_score = max(best_leg_score, s_cross, s_full)
+                    # Exact brand-subset match (e.g. legal='тс командор' inside rem2='командор208 тс командор лес'
+                    # or glued brand+digits 'командор121')
+                    if best_leg_score < 90.0 and not outlet1.legal_fio_key and not outlet2.fio_key:
+                        l1_w = l1.split()
+                        l1_brand = [w for w in l1_w if len(w) >= 4 and w not in _GENERIC_ENTITY_WORDS and not w.isdigit()]
+                        rem2_alpha = set(rem2) | {re.sub(r'\d+$', '', w) for w in rem2 if w and w[-1].isdigit() and len(w) >= 5}
+                        if l1_brand and (
+                            set(l1_w) <= rem2_alpha
+                            or (len(l1_brand) == 1 and len(l1_brand[0]) >= 6 and l1_brand[0] in rem2_alpha)
+                        ):
+                            best_leg_score = 90.0
             # (b) Cross-match legal2 vs name1 / rem1
             if l2 and name1 and (not n2_has_explicit_entity or not rem2 or (set(l2.split()) & set(name2.split()))):
                 if outlet2.legal_fio_key and outlet1.fio_key and outlet2.legal_fio_key == outlet1.fio_key:
@@ -1342,6 +1425,15 @@ def calculate_outlet_match_score(
                     s_cross = fuzz.token_sort_ratio(l2, rem1_str) if rem1_str else 0.0
                     s_full = fuzz.token_sort_ratio(l2, name1)
                     best_leg_score = max(best_leg_score, s_cross, s_full)
+                    if best_leg_score < 90.0 and not outlet2.legal_fio_key and not outlet1.fio_key:
+                        l2_w = l2.split()
+                        l2_brand = [w for w in l2_w if len(w) >= 4 and w not in _GENERIC_ENTITY_WORDS and not w.isdigit()]
+                        rem1_alpha = set(rem1) | {re.sub(r'\d+$', '', w) for w in rem1 if w and w[-1].isdigit() and len(w) >= 5}
+                        if l2_brand and (
+                            set(l2_w) <= rem1_alpha
+                            or (len(l2_brand) == 1 and len(l2_brand[0]) >= 6 and l2_brand[0] in rem1_alpha)
+                        ):
+                            best_leg_score = 90.0
             # (c) Legal1 vs Legal2 when at least one Name actually reflects the legal entity and neither has a conflicting FIO/corp
             if l1 and l2:
                 l1_toks = {w for w in l1.split() if len(w) >= 3}
@@ -1499,6 +1591,8 @@ def _has_hard_conflict(o1: OutletRecord, o2: OutletRecord) -> bool:
         if not (c1 & c2) and fuzz.token_sort_ratio(o1.city, o2.city) < 65:
             if not ((c1 & o2.settlements) or (c2 & o1.settlements)):
                 return True
+    elif o1.region and o2.region and o1.region != o2.region:
+        return True
     if o1.market_units and o2.market_units:
         for u_type in o1.market_units.keys() & o2.market_units.keys():
             if o1.market_units[u_type].isdisjoint(o2.market_units[u_type]):
@@ -1576,6 +1670,8 @@ class OutletsDeduplicator:
                         m.drogeri_ambiguous_addr = True
 
             for d in drog_v0_recs:
+                if d.drogeri_code and d.drogeri_code in drog_v1_coded:
+                    d.drogeri_has_coded_v1 = True
                 if not d.city and d.base_house and d.base_house != "б/н" and d.drogeri_stems:
                     key = (d.drogeri_stems, d.base_house)
                     if len(drog_v1_cities.get(key, set())) > 1:
@@ -1674,7 +1770,14 @@ class OutletsDeduplicator:
                         if m_idx in seen_m:
                             continue
                         sc, is_ex = calculate_outlet_match_score(u_rec, d_rec)
-                        if is_ex and sc >= NAME_EXACT_THRESHOLD and sc > attached_score:
+                        u_fio = u_rec.fio_key or u_rec.legal_fio_key
+                        d_fio = d_rec.fio_key or d_rec.legal_fio_key
+                        same_exact_fio = bool(
+                            u_fio and d_fio and u_fio == d_fio
+                            and u_rec.full_house and u_rec.full_house != "б/н"
+                            and u_rec.full_house == d_rec.full_house
+                        )
+                        if ((is_ex and sc >= NAME_EXACT_THRESHOLD) or (same_exact_fio and sc >= 85.0)) and sc > attached_score:
                             m_rec = self.master_records[m_idx]
                             if not _has_hard_conflict(u_rec, m_rec):
                                 seen_m.add(m_idx)

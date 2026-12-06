@@ -416,6 +416,22 @@ def test_all_outlets_p0_p1_p2_normalizer_fixes():
     assert extract_region_key('Калужское шоссе, д. 22') == ''
     assert extract_region_key('Чувашия, Чебоксарский р-н, Новое Атлашево п') == extract_region_key('Чувашская республика п.Новое Атлашево')
     assert extract_region_key('х.Красный Крым') == ''
+    # v3 region fixes (AccountingSystemAddress only, no street-name false positives)
+    assert extract_region_key('Москва, Москва, Чертановская улица, 47к1') == 'мск_мо'
+    assert extract_region_key('Санкт-Петербург, Санкт-Петербург, Невский пр, 10') == 'спб_ло'
+    assert extract_region_key('Ханты-Мансийский АО, Сургут г, Пролетарский пр-кт, 11') == 'хмао'
+    assert extract_region_key('Ханты-Мансийский а.о г.Нижневартовск, Ленина 5') == 'хмао'
+    assert extract_region_key('Ямало-Ненецкий а.о. г.Новый Уренгой, Мира 1') == 'янао'
+    assert extract_region_key('РуспубликаБашкортостан, г. Уфа, Ленина 10') == 'башкир'
+    assert extract_region_key('РФ, РСО-Алания, г. Владикавказ, ул. Первомайская, д. 27') == extract_region_key('362003, Северная Осетия - Алания Респ, Владикавказ г, Первомайская ул, 27') == 'осетия'
+    assert extract_region_key('КБР, г. Нальчик, ул. Осетинская, д. 126') == extract_region_key('Кабардино-Балкарская Республика, г. Нальчик, ул. Осетинская, д. 126') == 'кбр'
+    assert extract_region_key('Московская область,гМосква,Севастопольский прт, д. 11 Е') == 'мск_мо'
+    assert extract_region_key('Саранск, ул. Севастопольская, 128') == ''
+    assert extract_region_key('Карачаево-Черкесия, Адыге-Хабльский р-н, Адыге-Хабль аул') == 'кчр'
+    assert extract_store_code('СОЮЗ СВ. ИОАННА ВОИНА ООО (take-off) с 01.04.2018 2231', 'СОЮЗ СВ. ИОАННА ВОИНА ООО (take-off) с 01.04.2018') == '2231'
+    assert extract_store_code('СОЮЗ СВ. ИОАННА ВОИНА ООО', 'СОЮЗ СВ. ИОАННА ВОИНА ООО (take-off) с 01.04.2018') == ''
+    assert extract_address_details('Адыгея Респ, Красногвардейский р-н, Хатукай аул, Комсомольская ул, дом 4А') == ('4', '4а', 'хатукай', ['комсомольская'])
+    assert extract_address_details('363621, Северная Осетия - Алания Респ, Кировский р-н, Змейская ст-ца, Ленина ул, дом № 37') == ('37', '37', 'змейская', ['ленина'])
 
     # 2. P0: Metro city-trailing codes & Pyaterochka 4-letter ASCII alpha codes
     assert extract_store_code('МЕТРО Уфа 27') == '27'

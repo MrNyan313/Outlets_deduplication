@@ -206,6 +206,7 @@ _LEAD_DIGITS_RE = re.compile(r'\d+')
 # Store code extraction regexes
 _SC_STRIP_NOISE_RE = re.compile(
     r'\b\d+\s*%\s*(?:п\s*[/\\.]?\s*о)?\b'
+    r'|\b\d{2}\.\d{2}\.(?:19|20)\d{2}\b'
     r'|\b(?:дог|договор|св|инн|огрн|огрнип|кпп)\.?\s*(?:№\s*)?[\d/\-\.]+'
     r'|\b(?:дом|д|зд|здание|вл|влд|уч|кв)\.?\s*№\s*\d+[а-яa-z]?(?:[/\\]\d+)?'
     r'|\bрынок\s*№\s*\d+\b'
@@ -314,10 +315,10 @@ _MAJOR_CITY_SUF_RE = re.compile(
 )
 
 _SETTLEMENT_PATS = [
-    re.compile(r'\b(?:город|поселок|пос|село|деревня|станица|хутор|пгт|рп|гп|сп)(?:\.\s*|\s+)([а-яa-z0-9\-]+)'),
-    re.compile(r'(?<![/\\])\b(?:г|п|с|д|х|ст)\.(?![/\\])[\s]*([а-яa-z0-9\-]+)'),
-    re.compile(r'(?<![/\\])\b(?:г|п|с|д|х|ст)\s+([а-яa-z0-9\-]+)'),
-    re.compile(r'\b([а-яa-z0-9\-]+)\s+(?:г|п|с|д|пгт|рп|гп|сп)\b(?![/\\]|\.\s*[а-яa-z]|\.?[\s]*(?:№\s*)?\d)'),
+    re.compile(r'\b(?:город|поселок|пос|село|деревня|станица|хутор|аул|пгт|рп|гп|сп)(?:\.\s*|\s+)([а-яa-z0-9\-]+)'),
+    re.compile(r'(?<![/\\])\b(?:г|п|с|д|х|ст|ст-ца)\.(?![/\\])[\s]*([а-яa-z0-9\-]+)'),
+    re.compile(r'(?<![/\\])\b(?:г|п|с|д|х|ст|ст-ца)\s+([а-яa-z0-9\-]+)'),
+    re.compile(r'\b([а-яa-z0-9\-]+)\s+(?:г|п|с|д|пгт|рп|гп|сп|аул|ст-ца)\b(?![/\\]|\.\s*[а-яa-z]|\.?[\s]*(?:№\s*)?\d)'),
 ]
 _SETTLEMENT_POSTFIX_BEFORE_RE = re.compile(
     rf'\b(?:{STREET_TYPES}|р-н|р-он|район|района|обл|область|области|край|края|респ|республика|республики|округ|округа)\.?\s*$'
@@ -331,6 +332,9 @@ _ADMIN_REGION_PATS = [
     re.compile(r'\b(?:обл|область|области|край|края|респ|республика|республики|р-н|район|района|округ|округа|ао|с/п|с/с|с/о|г/п)\.?\s*([а-яa-z0-9\-]+)'),
 ]
 _PART_SKIP_RE = re.compile(rf'\b(?:{STREET_TYPES}|дом|д|зд|здание|стр|корп|кв|рынок)\b')
+_PART_ADMIN_RE = re.compile(
+    r'\b(?:обл|област[ьи]|кра[йя]|респ|республик[аи]|р-н|р-он|район\w*|округ\w*|ао|россия|рф)\b'
+)
 
 _STREET_PATTERNS_RE = [re.compile(p) for p in STREET_PATTERNS]
 _STREET_CAND_SPLIT_RE = re.compile(
@@ -430,20 +434,34 @@ _REGION_OBL_RE = re.compile(
     r'\s+(?:обл|област[ьи]|кра[йя]|автономн\w*)\b'
 )
 _REGION_RESP_RE = re.compile(
-    r'\b(татарстан|башкортостан|башкири\w*|дагестан|чеченск\w*|чечн\w*|ингушети\w*|осети\w*|алани\w*|'
-    r'(?<!красный\s)(?<!старый\s)крым|севастопол\w*|днр|донецк\w*|лнр|луганск\w*|марий|чуваш\w*|удмурт\w*|мордов\w*|калмык\w*|'
-    r'адыге\w*|якути\w*|саха|бурят\w*|коми|карел\w*|хакас\w*|тыва|тува|хмао|югра|янао|кабардино|карачаево)\b'
-    r'(?!\s*(?:ул|улица|пер|переулок|пр-кт|пр-т|проспект|ш|шоссе|б-р|бульвар|пл|площадь)\b)'
+    r'(?<!ул\. )(?<!улица )(?<!пр\. )(?<!проспект )(?<!пер\. )(?<!переулок )(?<!ш\. )(?<!шоссе )'
+    r'(?:\b(татарстан|башкортостан|башкири[яиею]|дагестан|чеченск\w*\s+респ\w*|чечн[яиею]|ингушети[яиею]|'
+    r'осети[яиею]|алани[яиею]|рсо|'
+    r'(?<!красный\s)(?<!старый\s)крым|севастопол[ьяюе]|'
+    r'днр|донецк\w*\s+(?:народн\w*|обл\w*|респ\w*)|лнр|луганск\w*\s+(?:народн\w*|обл\w*|респ\w*)|'
+    r'марий|чуваш(?:и[яиею]|ск\w*\s+респ\w*)|удмурт(?:и[яиею]|ск\w*\s+респ\w*)|мордови[яиею]|калмыки[яиею]|'
+    r'адыге[яиею](?!-)|якути[яиею]|саха|буряти[яиею]|коми|карели[яиею]|хакаси[яиею]|тыв[аыеу]|тув[аыеу]|'
+    r'хмао|ханты-?мансийск\w*|югр[аеы]\s+ао|янао|ямало-?ненецк\w*|'
+    r'кабардино|кбр|карачаево|кчр|'
+    r'респ(?:ублика)?\.?\s+алта[йя]|алта[йя]\s+респ\w*|^\s*алтай(?=\s*,))\b'
+    r'|(?:р[еу]спублик[аи])\s*(башкортостан)\b)'
+    r'(?!\s*(?:ул|улица|пер|переулок|пр-кт|пр-т|прт|пр|проспект|ш|шоссе|б-р|бульвар|пл|площадь|наб|набережная|проезд|пр-д)\b)'
 )
-_REGION_MSK_RE = re.compile(r'(?:^|[,;\s])(?:г\.?\s*москва|москва\s+г\b|мо\s*,)')
-_REGION_SPB_RE = re.compile(r'(?:^|[,;\s])(?:г\.?\s*санкт-петербург|санкт-петербург\s+г\b|спб\b)')
+_REGION_MSK_RE = re.compile(
+    r'(?:^|[,;\s])(?:г\.?\s*москва|москва\s+г\b|мо\s*,)'
+    r'|^\s*(?:\d{6}\s*,\s*)?(?:россия\s*,\s*)?москва\s*,'
+)
+_REGION_SPB_RE = re.compile(
+    r'(?:^|[,;\s])(?:г\.?\s*санкт-петербург|санкт-петербург\s+г\b|спб\b)'
+    r'|^\s*(?:\d{6}\s*,\s*)?(?:россия\s*,\s*)?санкт-петербург\s*,'
+)
 
 
 def extract_region_key(addr: str, street_col: str = "") -> str:
     """
     Extracts canonical Russian federal subject key from explicit regional markers in address.
     Merges Moscow+MO ('мск_мо'), SPb+LO ('спб_ло'), Crimea+Sevastopol ('крым'), DNR/LNR variants.
-    Never matches street names like 'Московское ш.' or 'Калужская ул.'.
+    Never matches street names like 'Московское ш.', 'Севастопольский прт', or 'ул. Осетинская'.
     """
     for src in (addr, street_col):
         t = normalize_text(src)
@@ -459,25 +477,38 @@ def extract_region_key(addr: str, street_col: str = "") -> str:
             return r
         m2 = _REGION_RESP_RE.search(t)
         if m2:
-            r = m2.group(1)[:6]
+            raw_m = (m2.group(1) or m2.group(2) or '').strip()
+            r = raw_m[:6]
             if r in ('днр', 'донецк'):
                 return 'днр'
             if r in ('лнр', 'луганс'):
                 return 'лнр'
             if r in ('крым', 'севаст'):
                 return 'крым'
-            if r in ('осети', 'алани'):
+            if r.startswith('осети') or r.startswith('алани') or r == 'рсо':
                 return 'осетия'
-            if r in ('башкор', 'башкир'):
+            if r.startswith('башкор') or r.startswith('башкир'):
                 return 'башкир'
-            if r in ('якути', 'саха'):
+            if r.startswith('якути') or r == 'саха':
                 return 'саха'
-            if r in ('хмао', 'югра'):
+            if r in ('хмао', 'ханты', 'ханты-') or r.startswith('югр'):
                 return 'хмао'
+            if r in ('янао', 'ямало', 'ямало-'):
+                return 'янао'
             if r.startswith('чуваш'):
                 return 'чуваш'
-            if r in ('чеченс', 'чечн'):
+            if r.startswith('чечен') or r.startswith('чечн'):
                 return 'чечня'
+            if r.startswith('адыге'):
+                return 'адыгея'
+            if r.startswith('кабард') or r == 'кбр':
+                return 'кбр'
+            if r.startswith('карача') or r == 'кчр':
+                return 'кчр'
+            if r.startswith('тыв') or r.startswith('тув'):
+                return 'тыва'
+            if 'алта' in raw_m:
+                return 'респ_алтай'
             return r
         if _REGION_MSK_RE.search(t):
             return 'мск_мо'
@@ -776,8 +807,7 @@ def extract_store_code(
     # Disabled for regular distributors so house numbers ('д. 116', 'Гагарина 114', 'Винника 35Д') are never mistaken for codes;
     # for regular distributors, still capture explicit uppercase brand/dock codes like 'ГИП50' / 'ГИП60'.
     if not strict_regular:
-        m_code = _SC_MIXED_RE.search(t_clean)
-        if m_code:
+        for m_code in _SC_MIXED_RE.finditer(t_clean):
             raw_code = m_code.group(1)
             if any(c.isdigit() for c in raw_code):
                 return _format_store_code(raw_code, distributor)
@@ -1115,6 +1145,20 @@ def extract_address_details_full(raw_addr: str) -> Tuple[str, str, str, List[str
                 detected_settlements.update(c_words)
                 if not city:
                     city = ' '.join(c_words)
+
+    # Fallback for '<Region>, <City>, <Street>, <House>' without explicit 'г.' marker
+    # (e.g. 'Московская обл., Климовск, Симферопольская улица, 11')
+    if not city and len(parts) >= 3:
+        for idx_p, part in enumerate(parts[:-1]):
+            if idx_p == 0 or _PART_SKIP_RE.search(part) or _PART_ADMIN_RE.search(part) or any(ch.isdigit() for ch in part):
+                continue
+            words = _ALNUM_WORD_RE.findall(part)
+            c_words = [w for w in words if len(w) >= 3 and w not in ADDRESS_STOP_WORDS and not w[0].isdigit()]
+            if 1 <= len(c_words) <= 2 and any(_PART_SKIP_RE.search(p2) for p2 in parts[idx_p + 1:]):
+                city = ' '.join(c_words)
+                settlement_words.update(c_words)
+                detected_settlements.update(c_words)
+                break
 
     # Extract clean street tokens using explicit street patterns on text without km
     # Inside explicit street patterns (e.g. 'ул. Московская'), region adjectives are valid street names

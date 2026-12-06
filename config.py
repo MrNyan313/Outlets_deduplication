@@ -31,6 +31,7 @@ OKEY_DISTRIBUTOR = "ОКЕЙ ООО (take off)"
 AUCHAN_DISTRIBUTOR = "АШАН ООО (take-off) с 01.04.2018"
 METRO_DISTRIBUTOR = "МЕТРО КЭШ ЭНД КЕРРИ ООО (take-off) с 01.04.2018"
 DROGERI_DISTRIBUTOR = "ДРОГЕРИ РИТЕЙЛ ООО"
+PYATEROCHKA_DISTRIBUTOR = "ПЯТЁРОЧКА"
 
 # Distributors that require strictly identical subnetwork ("Подсеть") and Name
 STRICT_SUBNETWORK_DISTRIBUTORS = {

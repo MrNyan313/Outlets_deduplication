@@ -2194,14 +2194,94 @@ def test_drogeri_retail_hybrid_rule():
     assert by_id["5"][0] == by_id["4"][0] and by_id["5"][1] == STATUS_IDENTICAL and by_id["5"][3] == 100.0
     # Pass 1 code conflict: 4117 stays UNIQUE
     assert "6" not in by_id and by_id["7"][1] == STATUS_UNIQUE
-    # Pass 2 clean hits: Автовская д4 and Мира пр. 78А -> SIMILAR 85%
-    assert by_id["9"][0] == by_id["8"][0] and by_id["9"][1] == STATUS_SIMILAR and by_id["9"][3] == 85.0
+    # Pass 2 clean hits: Улыбка Радуги СПБ -> IDENTICAL 100%, legacy Альпари -> SIMILAR 85%
+    assert by_id["9"][0] == by_id["8"][0] and by_id["9"][1] == STATUS_IDENTICAL and by_id["9"][3] == 100.0
     assert by_id["11"][0] == by_id["10"][0] and by_id["11"][1] == STATUS_SIMILAR and by_id["11"][3] == 85.0
     # Pass 2 guards: street type, full street set, multi-code ambiguity all rejected
     assert "12" not in by_id and by_id["13"][1] == STATUS_UNIQUE
     assert "14" not in by_id and by_id["15"][1] == STATUS_UNIQUE
     assert "16" not in by_id and by_id["17"][1] == STATUS_UNIQUE and by_id["18"][1] == STATUS_UNIQUE
     assert by_id["17"][0] != by_id["18"][0]
+
+
+def test_audit_v3_pyaterochka_ssiv_tander_komandor_step2b_and_region_guard():
+    """
+    Audit v3 fixes:
+    1. Pyaterochka cross-region ('Брянск' vs 'Москва, Москва', 'МО' vs 'Ханты-Мансийский АО') and
+       same-region ('Ногинск' vs 'Климовск') code collisions blocked using AccountingSystemAddress ONLY,
+       while genuine same-suburb ('Крутая Горка') stays merged.
+    2. SSIV (Верный) extracts trailing code from 'СОЮЗ СВ. ИОАННА ВОИНА ООО (take-off) с 01.04.2018 2231'.
+    3. Tander cross-region homonym ('Алексей' Краснодар vs Тамбов) blocked, while 'Северная Осетия' == 'РСО-Алания' stays merged.
+    4. Regular distributors:
+       - Brand-subset legal cross-match ('ООО "Торговая сеть Командор"' / 'ООО "ТС КОМАНДОР"' <-> 'Командор208/ТС Командор/...').
+       - Step 2b exact-FIO bridge pulls unmatched v0 into v1 group when same FIO + exact full house.
+       - 'аул'/'ст-ца' settlement extraction + cross-region guard prevents 'Адыгея Хатукай аул Крюков' <-> 'Алтай Залесово Карнаков'
+         and 'Дагестан Каспийск' <-> 'Осетия Змейская ст-ца'.
+    """
+    # 1. Pyaterochka collisions (no Street column needed!)
+    p5_m1 = make_row(1, "4141-Пятерочка г. Почеп", "Брянская обл. г.Почеп Мира ул. 64 А", 1, dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ", street="")
+    p5_d1 = make_row(2, "Пятёрочка 4141", "Москва, Москва, Чертановская улица, 47к1", 0, dist="ПЯТЁРОЧКА", street="")
+    p5_m2 = make_row(3, "4810-Пятерочка г. Щелково", "Московская обл. г.Щелково Фряновское ш. 72", 1, dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ", street="")
+    p5_d2 = make_row(4, "Дискаунтер_4810", "Ханты-Мансийский АО, Сургут г, Григория Кукуевицкого ул, 15", 0, dist="ПЯТЁРОЧКА", street="")
+    p5_m3 = make_row(5, "5409-Пятерочка", "Московская обл. г.Ногинск 3-го Интернационала ул. 236А", 1, dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ", street="")
+    p5_d3 = make_row(6, "Пятёрочка 5409", "Московская обл., Климовск, Симферопольская улица, 11", 0, dist="ПЯТЁРОЧКА", street="")
+    p5_m4 = make_row(7, "X5 E211", "Омская обл., Крутая Горка п., Российская улица, 7А", 1, dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ", street="")
+    p5_d4 = make_row(8, "Гипермаркет_E211", "Омская обл. г.Омск, мкр.Крутая Горка Российская ул 7А", 0, dist="ПЯТЁРОЧКА", street="")
+    res_p5 = OutletsDeduplicator([OutletRecord(i, r, COL_INDICES) for i, r in enumerate([p5_m1, p5_d1, p5_m2, p5_d2, p5_m3, p5_d3, p5_m4, p5_d4])]).run()
+    by_p5 = {r[2][0]: r for r in res_p5}
+    assert "1" not in by_p5 and by_p5["2"][1] == STATUS_UNIQUE
+    assert "3" not in by_p5 and by_p5["4"][1] == STATUS_UNIQUE
+    assert "5" not in by_p5 and by_p5["6"][1] == STATUS_UNIQUE
+    assert by_p5["7"][0] == by_p5["8"][0] and by_p5["8"][1] == STATUS_IDENTICAL
+
+    # 2. SSIV trailing code after date
+    ss_m = make_row(10, "СОЮЗ СВ. ИОАННА ВОИНА ООО (take-off) с 01.04.2018 2231", "Санкт-Петербург, Среднерогатская улица, 11стр1", 1,
+                    dist="СОЮЗ СВ. ИОАННА ВОИНА ООО (take-off) с 01.04.2018; СПЛАТ ГЛОБАЛ", subnetwork="Ru_Верный")
+    ss_d = make_row(11, "2231", "Санкт-Петербург, Среднерогатская улица, 11стр1", 0,
+                    dist="СОЮЗ СВ. ИОАННА ВОИНА ООО (take-off) с 01.04.2018", subnetwork="Ru_Верный")
+    res_ss = OutletsDeduplicator([OutletRecord(0, ss_m, COL_INDICES), OutletRecord(1, ss_d, COL_INDICES)]).run()
+    assert len(res_ss) == 2 and res_ss[0][0] == res_ss[1][0] and res_ss[1][1] == STATUS_IDENTICAL
+
+    # 3. Tander cross-region guard (AccountingSystemAddress only)
+    tn_m1 = make_row(20, "Алексей", "Краснодарский край, Щербиновский р-н, Ейское Укрепление с, Советов ул, 10", 1,
+                     dist="ТАНДЕР АО (take-off) с 01.04.2018; СПЛАТ ГЛОБАЛ", subnetwork="Ru_Магнит")
+    tn_d1 = make_row(21, "Алексей", "Тамбовская обл, Тамбов г, Воронежская ул, 18", 0,
+                     dist="ТАНДЕР АО (take-off) с 01.04.2018", subnetwork="Ru_Магнит")
+    tn_m2 = make_row(22, "Гугкаевский", "Северная Осетия - Алания Респ, Владикавказ г, Гугкаева ул, 61", 1,
+                     dist="ТАНДЕР АО (take-off) с 01.04.2018; СПЛАТ ГЛОБАЛ", subnetwork="Ru_Магнит")
+    tn_d2 = make_row(23, "Гугкаевский", "РСО-Алания, Владикавказ г, Гугкаева ул, 61", 0,
+                     dist="ТАНДЕР АО (take-off) с 01.04.2018", subnetwork="Ru_Магнит")
+    res_tn = OutletsDeduplicator([OutletRecord(i, r, COL_INDICES) for i, r in enumerate([tn_m1, tn_d1, tn_m2, tn_d2])]).run()
+    by_tn = {r[2][0]: r for r in res_tn}
+    assert "20" not in by_tn and by_tn["21"][1] == STATUS_UNIQUE
+    assert by_tn["22"][0] == by_tn["23"][0] and by_tn["23"][1] == STATUS_IDENTICAL
+
+    # 4a. Regular: Командор legal subset & glued brand+digits ('Командор121') cross-match
+    km_m = make_row_legal(30, "Командор208/ТС Командор/Лес.Горького,110,стр.2", "", "662541, Красноярский край, Лесосибирск г, Горького ул, 110, стр 2", 1, dist="Алмакор и К ООО; СПЛАТ ГЛОБАЛ")
+    km_d = make_row_legal(31, 'ООО "Торговая сеть  Командор"', 'ООО "ТС КОМАНДОР"', "(Хороший К-208) 662541, Красноярский край, Лесосибирск г, Горького ул, 110, стр 2", 0, dist="Алмакор и К ООО")
+    km_m2 = make_row_legal(32, "Командор122/Зеленогорск /ТС Ком/Хороший/ бенк", "", "663694, Красноярский край, Зеленогорск г, Энергетиков ул, дом 2", 1, dist="Алмакор и К ООО; СПЛАТ ГЛОБАЛ")
+    km_d2 = make_row_legal(33, 'ООО "Торговая сеть Командор"', 'ООО "ТС КОМАНДОР"', "(Хороший К-122) 663690, Красноярский край, Зеленогорск г, Энергетиков ул, дом 2", 0, dist="Алмакор и К ООО")
+    res_km = OutletsDeduplicator([OutletRecord(i, r, COL_INDICES) for i, r in enumerate([km_m, km_d, km_m2, km_d2])]).run()
+    by_km = {r[2][0]: r for r in res_km}
+    assert by_km["30"][0] == by_km["31"][0] and by_km["32"][0] == by_km["33"][0]
+
+    # 4b. Regular: Step 2b exact-FIO bridge (address-only v1 master + matched v0_A + unmatched v0_B with same FIO)
+    fr_m = make_row_legal(40, "Вилючинск г, Крашенинникова ул, дом 32", "", "684090, Камчатский край, Вилючинск г, Крашенинникова ул, дом 32", 1)
+    fr_d1 = make_row_legal(41, "Вилючинск г, Крашенинникова ул, дом 32", "ИП Фролов Александр Евгеньевич", "684090, Камчатский край, Вилючинск г, Крашенинникова ул, дом 32", 0, dist="Дист 1")
+    fr_d2 = make_row_legal(42, "Индивидуальный предприниматель Фролов Александр Евгеньевич", "ИП Фролов Александр Евгеньевич", "684090, Камчатский край, Вилючинск г, Крашенинникова ул, дом 32", 0, dist="Дист 2")
+    res_fr = OutletsDeduplicator([OutletRecord(i, r, COL_INDICES) for i, r in enumerate([fr_m, fr_d1, fr_d2])]).run()
+    assert len(res_fr) == 3 and res_fr[0][0] == res_fr[1][0] == res_fr[2][0]
+
+    # 4c. Regular: Хатукай аул (Адыгея) != Залесово (Алтай) and Каспийск (Дагестан) != Змейская ст-ца (Осетия)
+    kr_m = make_row_legal(50, "Крюков Д.В. ИП", "", "Адыгея Респ, Красногвардейский р-н, Хатукай аул, Комсомольская ул, дом 4А", 1)
+    kr_d = make_row_legal(51, "Карнаков С.В. ИП", "ИП Карнаков Семён Владимирович", "659220, Алтайский край, р-н Залесовский, с Залесово, ул Комсомольская, влд. 4а", 0)
+    res_kr = OutletsDeduplicator([OutletRecord(0, kr_m, COL_INDICES), OutletRecord(1, kr_d, COL_INDICES)]).run()
+    assert len(res_kr) == 1 and res_kr[0][1] == STATUS_UNIQUE
+
+    bn_m = make_row_legal(52, 'Магазин "Baby Ням " №2 Аджиниязова Т.Т.', "", "Республика Дагестан, г. Каспийск, ул.Ленина, д. 37", 1)
+    bn_d = make_row_legal(53, "Зм Школа №2 (Ленина 37)", "", "363621, Северная Осетия - Алания Респ, Кировский р-н, Змейская ст-ца, Ленина ул, дом № 37", 0)
+    res_bn = OutletsDeduplicator([OutletRecord(0, bn_m, COL_INDICES), OutletRecord(1, bn_d, COL_INDICES)]).run()
+    assert len(res_bn) == 1 and res_bn[0][1] == STATUS_UNIQUE
 
 
 
