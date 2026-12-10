@@ -171,9 +171,28 @@ _CSV_APT_TAIL_RE = re.compile(
 _CSV_KORP_TAIL_RE = re.compile(
     rf'(\b(?:{STREET_TYPES}|мкр|кв-л|линия)\.?\s*,\s*\d+[а-яa-z]?)\s*,\s*(\d{{1,3}}[а-яa-z]?)\s*,\s*$'
 )
+# Leading-comma 1C/KLADR CSV exports without explicit street type (e.g. ',,,,Якутск,,Курашова,29,2,')
+_CSV_LEAD_APT_TAIL_RE = re.compile(
+    r'^(,(?:[^,]*,){4,}\s*[а-яa-z\-]{3,}\s*,\s*\d+[а-яa-z]?(?:\s*[/\\]\s*\d{1,4})?)\s*,,\s*\d+\s*$'
+)
+_CSV_LEAD_KORP_TAIL_RE = re.compile(
+    r'^(,(?:[^,]*,){4,}\s*[а-яa-z\-]{3,}\s*,\s*\d+[а-яa-z]?)\s*,\s*(\d{1,2}[а-яa-z]?)\s*,\s*$'
+)
 _UNIT_SPLIT_RE = re.compile(
     r'\b(?:кв(?!-л)(?![^,]*,\s*(?:дом|д|зд|здание)\.?\s*(?:№\s*)?\d)|'
-    r'квартира|пом|помещение|комн|оф|офис|эт|этаж|место|контейнер|бутик|павильон|секция)\b'
+    r'квартира|пом|помещение|комн|оф|офис|эт|этаж|место|контейнер|бутик|павильон|пав|секция)\b'
+)
+# Trailing unit/office suffix after a slash house fraction (e.g. '23/1-2' -> '23/1', '8/2-3' -> '8/2')
+_SLASH_UNIT_TAIL_RE = re.compile(r'(\b\d{1,4}[а-яa-z]?\s*[/\\]\s*\d{1,4}[а-яa-z]?)\s*-\s*\d{1,4}\b')
+# Raw-case street prefix / glued house pre-normalization (e.g. 'улМира', 'улС оветская', 'ул Макаренко18/1')
+_GLUED_UL_SPLIT_RE = re.compile(r'(?<![А-ЯЁа-яё])ул([А-ЯЁ])\s+([а-яё]{3,})')
+_GLUED_ST_PREFIX_RE = re.compile(r'(?<![А-ЯЁа-яё])(ул|пер|пл|пр)([А-ЯЁ][а-яё]{2,})')
+_GLUED_WORD_HOUSE_RE = re.compile(
+    rf'(\b(?:{STREET_TYPES})\.?\s+[а-я]{{4,}}|\b(?:вблизи|дома))(\d{{1,3}}(?!\d)(?:[/\\]\d{{1,4}}(?!\d))?[а-я]?(?![а-я]))'
+)
+_BYVSH_STREET_RE = re.compile(
+    r'\(\s*бывш(?:ая|ий|ее)?\.?\s*(?:(?:ул|улица|пр|пр-кт|пр-т|пер|переулок|б-р|бул|ш|шоссе|пл)\.?\s*)?'
+    r'([а-я0-9\-_]+(?:\s+[а-я0-9\-_]+){0,2})\s*\)'
 )
 _LIT_GUARD = r'(?!й\b|(?:д|к|с|п)\.?\s*\d)([а-яa-z])(?![а-яa-z]|-[а-яa-z])'
 _HOUSE_M1_RE = re.compile(
@@ -193,7 +212,10 @@ _DATE_STRIP_RE = re.compile(
     r'\b\d+[- ]*(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|года|лет(?:ия)?(?:\s+[а-яa-z]+)?)\b',
     re.IGNORECASE,
 )
-_SHOP_TAIL_SPLIT_RE = re.compile(r'\b(?:ртт|магазин|склад)\b|\bмаг(?:\.|(?=\s|$|["«„,]))')
+_SHOP_TAIL_SPLIT_RE = re.compile(r'\b(?:ртт|магазин|склад)\b|\bм-н(?=\s*["«„])|\bмаг(?:\.|(?=\s|$|["«„,]))')
+_COMMA_KORP_END_RE = re.compile(
+    rf'[а-яa-z\.][\s,]+(\d{{1,4}})\s*(?:[-\s]*{_LIT_GUARD})?\s*,\s*(\d{{1,2}})\s*$'
+)
 _HOUSE_M4_RE = re.compile(
     rf'[, ]+(\d+)\s*(?:[-\s]*{_LIT_GUARD})?(?:\s*[/\\-]\s*(\d{{1,4}}(?!\d)(?:[а-яa-z](?![а-яa-z]|-[а-яa-z]))?))?\s*$'
 )
@@ -203,11 +225,28 @@ _HOUSE_M5_RE = re.compile(
 _SLASH_SPACE_RE = re.compile(r'\s*[/\\]\s*')
 _LEAD_DIGITS_RE = re.compile(r'\d+')
 
+# Corner address patterns (Type A: 'ул. Свободы, 226/Строителей, 12'; Type B: 'ул. Комсомольская/ул. Пушкина 106 Б/1 А')
+_CORNER_TYPE_A_RE = re.compile(
+    rf'\b{STREET_TYPES}(?:\.\s*|\s+)([а-я0-9\-\.\s]{{3,35}}?)[,\s]+(?:(?:дом|д|зд|здание|стр|вл|влд)\.?\s*(?:№\s*)?)?'
+    rf'(\d{{1,4}})\s*(?:[-\s]*{_LIT_GUARD})?\s*/\s*'
+    rf'(?:{STREET_TYPES}(?:\.\s*|\s+))?([а-я][а-я0-9\-\.\s]{{2,35}}?)[,\s]+(?:(?:дом|д|зд|здание|стр|вл|влд)\.?\s*(?:№\s*)?)?'
+    rf'(\d{{1,4}})\s*(?:[-\s]*{_LIT_GUARD})?(?=$|[\s,;.(])'
+)
+_CORNER_TYPE_B_RE = re.compile(
+    rf'\b{STREET_TYPES}(?:\.\s*|\s+)([а-я][а-я\-\.\s]{{2,30}}?)\s*/\s*'
+    rf'(?:{STREET_TYPES}(?:\.\s*|\s+))?([а-я][а-я\-\.\s]{{2,30}}?)[,\s]+(?:(?:дом|д|зд|здание|стр|вл|влд)\.?\s*(?:№\s*)?)?'
+    rf'(\d{{1,4}})\s*(?:[-\s]*{_LIT_GUARD})?\s*/\s*(\d{{1,4}})\s*(?:[-\s]*{_LIT_GUARD})?(?=$|[\s,;.(])'
+)
+_CORNER_STREET_REJECT_WORDS = EXPLICIT_STREET_STOP_WORDS | {
+    'магазин', 'маг', 'рынок', 'склад', 'корп', 'стр', 'лит', 'кв',
+    'офис', 'пав', 'пом', 'секция', 'блок', 'ряд', 'место', 'база',
+}
+
 # Store code extraction regexes
 _SC_STRIP_NOISE_RE = re.compile(
     r'\b\d+\s*%\s*(?:п\s*[/\\.]?\s*о)?\b'
     r'|\b\d{2}\.\d{2}\.(?:19|20)\d{2}\b'
-    r'|\b(?:дог|договор|св|инн|огрн|огрнип|кпп)\.?\s*(?:№\s*)?[\d/\-\.]+'
+    r'|\b(?:дог|договор|адд|тдб|дс|св|инн|огрн|огрнип|кпп)\.?\s*(?:№\s*)?[\d/\-\.]+'
     r'|\b(?:дом|д|зд|здание|вл|влд|уч|кв)\.?\s*№\s*\d+[а-яa-z]?(?:[/\\]\d+)?'
     r'|\bрынок\s*№\s*\d+\b'
     r'|(?<!\d)(?:(?:\+7|8|7)[\s\-\(\)]*)?9\d{2}[\s\-\)\(]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?!\d)',
@@ -225,7 +264,9 @@ _SC_NO_RE = re.compile(r'(?:[№#]|\bN\.?)\s*(\d+[а-яa-z0-9]*)', re.IGNORECASE
 _SC_SLASH_CODE_RE = re.compile(r'(?<![0-9])/(\d{2,4})(?=\s+[а-яА-Яa-zA-Z]|\s*$)')
 _SC_PAREN_RE = re.compile(r'\(([0-9a-zA-Zа-яА-Я]+)\)')
 _SC_PREF_RE = re.compile(
-    r'\b(дискаунтер|гипермаркет|супермаркет|магазин|маг|тт|пятерочка|верный|атак(?:\s+ооо)?|чижик|даркстор|x5|х5|дикси|метро|metro|ашан|лента)(?:[_ \-]+|(?=\d))(?:дикси[_ \-]+)?([0-9a-zA-Zа-яА-Я]+)\b',
+    r'\b(дискаунтер|гипермаркет|супермаркет|магазин|маг|тт|пятерочка|верный|атак(?:\s+ооо)?|чижик|даркстор|x5|х5|дикси|метро|metro|ашан|лента)'
+    r'(?:[_ \-]+|(?=\d)|(?<=[а-яА-Я])(?=[A-Za-z]))'
+    r'(?:дикси[_ \-]+)?([0-9a-zA-Zа-яА-Я]+)\b',
     re.IGNORECASE,
 )
 _SC_METRO_CITY_RE = re.compile(r'\b(?:метро|metro)\b[^0-9()]{1,40}\b(\d{1,3})\b', re.IGNORECASE)
@@ -576,6 +617,16 @@ def stem_street_token(token: str) -> str:
     return t
 
 
+def _preclean_raw_address(addr: str) -> str:
+    """Splits CamelCase glued street prefixes ('улМира', 'улС оветская') before lowercasing."""
+    if not addr:
+        return ""
+    s = str(addr)
+    s = _GLUED_UL_SPLIT_RE.sub(r'ул \1\2', s)
+    s = _GLUED_ST_PREFIX_RE.sub(r'\1 \2', s)
+    return s
+
+
 def extract_house_components(addr: str) -> Tuple[str, str]:
     """
     Extracts house number components from an address string.
@@ -587,7 +638,7 @@ def extract_house_components(addr: str) -> Tuple[str, str]:
          '33\\19' -> ('33', '33/19')
          'б\\н' or no house -> ('б/н', 'б/н')
     """
-    t = normalize_text(addr)
+    t = normalize_text(_preclean_raw_address(addr))
     if not t:
         return "б/н", "б/н"
 
@@ -607,6 +658,9 @@ def extract_house_components(addr: str) -> Tuple[str, str]:
     # Remove 6-digit postal code
     t = _POSTAL_RE.sub('', t)
 
+    # Separate house numbers glued directly to Cyrillic street names ('ул Макаренко18/1' -> 'ул Макаренко 18/1')
+    t = _GLUED_WORD_HOUSE_RE.sub(r'\1 \2', t)
+
     # Strip trailing 5+ digit internal accounting/GLN codes after slash (e.g. 'д. 18 / 390645030')
     t = _TRAILING_GLN_RE.sub('', t).strip()
 
@@ -622,15 +676,20 @@ def extract_house_components(addr: str) -> Tuple[str, str]:
 
     # Strip trailing apartment column in 1C/KLADR CSV exports ('Лесная ул,4,,52' -> 'Лесная ул,4')
     t = _CSV_APT_TAIL_RE.sub(r'\1', t)
-    # Convert 1C/KLADR CSV korpus column ('Горького ул, 97, 1,' -> 'Горького ул, 97 корп 1')
+    t = _CSV_LEAD_APT_TAIL_RE.sub(r'\1', t)
+    # Convert 1C/KLADR CSV korpus column ('Горького ул, 97, 1,' -> 'Горького ул, 97 корп 1'; ',,,,Якутск,,Курашова,29,2,' -> '29 корп 2')
     t = _CSV_KORP_TAIL_RE.sub(r'\1 корп \2', t)
+    t = _CSV_LEAD_KORP_TAIL_RE.sub(r'\1 корп \2', t)
 
     # Mask km phrases (e.g. "7-й км", "24 км", "км 18") so kilometer numbers are not mistaken for house numbers
     t = _KM_MASK_RE.sub(' ', t)
 
-    # Cut off interior unit info (apartment, office, room, market stall/booth)
+    # Cut off interior unit info (apartment, office, room, market stall/booth/pavilion)
     # Skip 'кв-л' and 'кв. <quarter>, д. <num>' so quarter prefixes before a house number are not cut off
     t = _UNIT_SPLIT_RE.split(t)[0].strip()
+
+    # Strip trailing office/apartment dash suffix after slash fraction ('23/1-2' -> '23/1', '8/2-3' -> '8/2')
+    t = _SLASH_UNIT_TAIL_RE.sub(r'\1', t)
 
     # 1. House with korpus/building/stroenie: e.g. "15, к 3", "д.15,к.3", "15 стр 3", "дом 2 стр Б"
     m1 = _HOUSE_M1_RE.search(t)
@@ -668,13 +727,22 @@ def extract_house_components(addr: str) -> Tuple[str, str]:
     t_no_date = _DATE_STRIP_RE.sub('', t)
 
     # Cut off trailing shop/RTT descriptions when a house digit already precedes them
-    # (e.g. 'ул. Украинская 36 РТТ маг. "10"' -> 'ул. Украинская 36', 'Просп. Победы 102 РТТ "Аверс №6"' -> '... 102')
+    # (e.g. 'ул. Украинская 36 РТТ маг. "10"' -> 'ул. Украинская 36', 'ул. Мира, 25, 1, м-н "Кураж"' -> '... 25, 1')
     shop_parts = _SHOP_TAIL_SPLIT_RE.split(t_no_date, maxsplit=1)
     if len(shop_parts) > 1 and _LEAD_DIGITS_RE.search(shop_parts[0]):
         t_no_date = shop_parts[0]
 
     # 4. Number at end of address string or after comma: e.g. "Татищева бульвар, 6а" or "ул 21"
     t_no_date = t_no_date.rstrip(' ,.;')
+    # 4a. Non-CSV trailing '<house>, <1-2 digit korpus/unit>' after a street (e.g. 'пер. Школьный 3, 1', 'ул. Мира, 25, 1', 'Профсоюзная ул 7,1')
+    if _PART_STREET_TYPE_RE.search(t_no_date):
+        m_ck = _COMMA_KORP_END_RE.search(t_no_date)
+        if m_ck:
+            base_num = m_ck.group(1)
+            lit = m_ck.group(2) or ''
+            korp = m_ck.group(3)
+            return base_num, f"{base_num}{lit}к{korp}"
+
     m4 = _HOUSE_M4_RE.search(t_no_date)
     if m4:
         base_num = m4.group(1)
@@ -1050,18 +1118,88 @@ def _extract_numbered_or_lettered_street(text: str) -> List[str]:
     return []
 
 
+def extract_alt_street_tokens(raw_addr: str) -> List[str]:
+    """
+    Extracts former/alternative street name tokens from parenthetical '(бывш. ...)' annotations
+    (e.g. 'ул. Центральная (бывш. Ленина), д. 94' -> ['ленина']).
+    """
+    if not raw_addr or 'бывш' not in str(raw_addr).lower():
+        return []
+    t = normalize_text(_preclean_raw_address(raw_addr))
+    t = _ANNIV_RE.sub(r'\1_лет', t)
+    m = _BYVSH_STREET_RE.search(t)
+    if not m:
+        return []
+    cand = _STREET_CAND_SPLIT_RE.split(m.group(1).strip())[0]
+    cand = _STREET_CAND_TRIM_RE.sub('', cand).strip()
+    return [
+        w for w in _WORD_RE.findall(cand)
+        if len(w) >= 3 and w not in EXPLICIT_STREET_STOP_WORDS and ('_' in w or not any(c.isdigit() for c in w))
+    ]
+
+
+def _clean_corner_street_tokens(raw_street: str) -> List[str]:
+    """Cleans street name fragment inside a corner address match."""
+    cand = _ANNIV_RE.sub(r'\1_лет', raw_street.strip())
+    cand = _STREET_CAND_TRIM_RE.sub('', cand).strip()
+    return [
+        w for w in _WORD_RE.findall(cand)
+        if len(w) >= 3 and w not in _CORNER_STREET_REJECT_WORDS and ('_' in w or not any(c.isdigit() for c in w))
+    ]
+
+
+def extract_corner_addresses(raw_addr: str) -> List[Tuple[List[str], str, str]]:
+    """
+    Detects corner/intersection addresses with two distinct streets and two houses:
+      - Type A: 'ул. Свободы, 226/Строителей, 12', 'ул. Октябрьская, д. 21/ул. Рожкова, д. 25'
+      - Type B: 'ул. Комсомольская/ул. Пушкина 106 Б/1 А', 'ул. Епифанская/ул. Кирова, д. 128/8'
+    Returns list of 2 valid (street_tokens, base_house, full_house) sides, or [] for non-corner addresses.
+    """
+    if not raw_addr or '/' not in str(raw_addr):
+        return []
+    t = normalize_text(_preclean_raw_address(raw_addr))
+    t = _PHONE_RE.sub(' ', t)
+    t = _GLUED_ID_RE.sub(' ', t)
+    t = _DOUBLE_SLASH_RE.sub('/', t)
+    t = _POSTAL_RE.sub('', t)
+    t = _GLUED_WORD_HOUSE_RE.sub(r'\1 \2', t)
+    t = _TRAILING_GLN_RE.sub('', t)
+    t = _UNIT_SPLIT_RE.split(t)[0].strip()
+
+    m_a = _CORNER_TYPE_A_RE.search(t)
+    if m_a:
+        st1 = _clean_corner_street_tokens(m_a.group(1))
+        st2 = _clean_corner_street_tokens(m_a.group(4))
+        b1, l1 = m_a.group(2), m_a.group(3) or ''
+        b2, l2 = m_a.group(5), m_a.group(6) or ''
+        if st1 and st2 and st1 != st2:
+            return [(st1, b1, b1 + l1), (st2, b2, b2 + l2)]
+
+    m_b = _CORNER_TYPE_B_RE.search(t)
+    if m_b:
+        st1 = _clean_corner_street_tokens(m_b.group(1))
+        st2 = _clean_corner_street_tokens(m_b.group(2))
+        b1, l1 = m_b.group(3), m_b.group(4) or ''
+        b2, l2 = m_b.group(5), m_b.group(6) or ''
+        if st1 and st2 and st1 != st2:
+            return [(st1, b1, b1 + l1), (st2, b2, b2 + l2)]
+
+    return []
+
+
 def extract_address_details_full(raw_addr: str) -> Tuple[str, str, str, List[str], Set[str]]:
     """
     Extracts normalized address details including all detected settlement tokens:
     Returns: (base_house, full_house, city, street_tokens, all_settlements)
     """
-    t = normalize_text(raw_addr)
+    t = normalize_text(_preclean_raw_address(raw_addr))
     # Strip trailing annotations in parentheses
     t = _TRAILING_PAREN_RE.sub('', t).strip()
-    base_house, full_house = extract_house_components(t)
+    base_house, full_house = extract_house_components(raw_addr)
 
     # Clean address from postal code, municipal 'г.о.' prefix, parenthetical rural-settlement/district annotations
     addr_clean = _POSTAL_RE.sub('', t)
+    addr_clean = _GLUED_WORD_HOUSE_RE.sub(r'\1 \2', addr_clean)
     addr_clean = _GO_PREFIX_RE.sub(' ', addr_clean)
     addr_clean = _PAREN_ADMIN_RE.sub(' ', addr_clean)
     addr_clean_raw_parens = addr_clean
@@ -1281,6 +1419,18 @@ def extract_address_details_full(raw_addr: str) -> Tuple[str, str, str, List[str
                         street_words.append(w)
             if street_words:
                 break
+
+    # For corner addresses ('ул. Свободы, 226/Строителей, 12' or 'ул. Комсомольская/ул. Пушкина 106 Б/1 А'),
+    # keep side 1's street and house paired consistently (preventing cross-pairing street 1 with house 2).
+    if '/' in t:
+        corners = extract_corner_addresses(raw_addr)
+        if corners:
+            c1_st, c1_base, c1_full = corners[0]
+            if not street_words or set(c1_st) & set(street_words):
+                street_words = c1_st
+            if base_house != c1_base:
+                base_house = c1_base
+                full_house = c1_full
 
     return base_house, full_house, city, street_words, detected_settlements
 

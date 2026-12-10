@@ -2359,6 +2359,174 @@ def test_audit_v4_auchan_year_comma_city_p5_moskovskaya_and_street_typo_blocking
     assert len(res_kh) == 2 and res_kh[0][0] == res_kh[1][0]
 
 
+def test_audit_v5_dadata_cross_audit_p0_and_p1_fixes():
+    """
+    Audit v5 fixes (from DaData cross-audit):
+    P0.1: Glued alpha-start Pyaterochka codes ('ПятёрочкаD326' <-> 'Дискаунтер_D326').
+    P0.2: Cross-region guard blocks common-street collisions ('Тавда Ленина 100' vs 'Лямбирь Ленина 40',
+          'ст-ца Советская' vs 'Советская ул.', 'Адмирала Макарова' vs 'Адмирала Старикова', Tander 'Поющий'),
+          while preserving genuine oblast geocoder typos ('Троицк Сони Кривой 34', 'Зеленогорск Набережная 75А').
+    P1.3: 'АДД №...' / 'ТДБ №...' contract numbers do not conflict as store_codes.
+    P1.4: 'улМира', 'улС оветская', 'ул Макаренко18/1', and '(бывш. Ленина)' merge cleanly without false positives.
+    P1.5: 'пав' unit cutoff, '23/1-2,', ',,,,Якутск,,Курашова,29,2,', 'пер. Школьный 3, 1', and corner addresses
+          ('Свободы, 226/Строителей, 12' matches both Свободы 226 and Строителей 12, never Свободы 12).
+    P1.6: Compound brands ('ФудЭкспорт' <-> 'Фуд Экспорт', 'СБЕРКОРЗИНА' <-> 'Сбер Корзина') merge;
+          Step 2b initials guard blocks 'Багирова Х.С.К.' from absorbing 'ИП Садыгов'.
+    """
+    # P0.1: Glued PyaterochkaD326
+    p5_gm = make_row(1, "ПятёрочкаD326", "Московская обл., Чехов, Вокзальная улица, 1а", 1, dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ", street="")
+    p5_gd = make_row(2, "Дискаунтер_D326", "Московская обл, Чехов г, Столбовая пгт, Вокзальная ул, стр 1А", 0, dist="ПЯТЁРОЧКА", street="")
+    res_p5g = OutletsDeduplicator([OutletRecord(0, p5_gm, COL_INDICES), OutletRecord(1, p5_gd, COL_INDICES)]).run()
+    assert len(res_p5g) == 2 and res_p5g[0][0] == res_p5g[1][0] and res_p5g[1][1] == STATUS_IDENTICAL
+
+    # P0.2: Cross-region common-street collisions blocked; oblast typos on same house preserved
+    col_pairs = [
+        (
+            make_row(10, "4831-Пятерочка", "Свердловская обл. г.Тавда Ленина ул. 100 пом.1", 1, dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ", street=""),
+            make_row(11, "Дискаунтер_4831", "Мордовия, Лямбирский р-н, Лямбирь с, Ленина ул, 40", 0, dist="ПЯТЁРОЧКА", street=""),
+        ),
+        (
+            make_row(12, "4480-Пятерочка ст. Советская", "Краснодарский край ст-ца Советская Ленина ул. 276", 1, dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ", street=""),
+            make_row(13, "Дискаунтер_4480", "Смоленская обл. г.Рославль, Советская ул. 82", 0, dist="ПЯТЁРОЧКА", street=""),
+        ),
+        (
+            make_row(14, "Дискаунтер_3BVD", "Краснодарский край, Краснодар г, им. Адмирала Макарова ул, 5, к 2", 0, dist="ПЯТЁРОЧКА", street=""),
+            make_row(15, "Дискаунтер_3BVD", "Пермский край, Пермь г, Адмирала Старикова ул, 17", 0, dist="ПЯТЁРОЧКА", street=""),
+        ),
+        (
+            make_row(16, "Поющий", "Адыгея, Красногвардейский р-н, Красногвардейское с, Молодежная ул, 4", 0, dist="ТАНДЕР АО (take-off) с 01.04.2018", subnetwork="Ru_Магнит", street=""),
+            make_row(17, "Поющий", "Московская обл, Красногорск г, Молодежная ул, 6", 0, dist="ТАНДЕР АО (take-off) с 01.04.2018", subnetwork="Ru_Магнит", street=""),
+        ),
+    ]
+    for r_a, r_b in col_pairs:
+        res_c = OutletsDeduplicator([OutletRecord(0, r_a, COL_INDICES), OutletRecord(1, r_b, COL_INDICES)]).run()
+        if r_a[COL_INDICES['IsVendor']] == '1':
+            assert len(res_c) == 1 and res_c[0][1] == STATUS_UNIQUE
+        else:
+            assert len(res_c) == 2 and res_c[0][0] != res_c[1][0]
+
+    # Genuine oblast geocoder typos on identical street + house MUST still merge
+    keep_pairs = [
+        (
+            make_row(20, "Пятёрочка336W", "Москва, Троицк, Сони Кривой улица, 34", 1, dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ", street=""),
+            make_row(21, "Дискаунтер_336W", "Челябинская обл. г.Троицк, Сони Кривой ул 34", 0, dist="ПЯТЁРОЧКА", street=""),
+        ),
+        (
+            make_row(22, "Пятерочка 34PN", "663692 Красноярский край,г.Зеленогорск ,Набережная ул 75А", 1, dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ", street=""),
+            make_row(23, "Дискаунтер_34PN", "663692, г.Санкт-Петербург, г.Зеленогорск, Набережная ул, 75А", 0, dist="ПЯТЁРОЧКА", street=""),
+        ),
+        (
+            make_row(24, "Дискаунтер_36W0", "Челябинская обл, Сосновский р-н, Северный п, Энтузиастов ул, 1", 1, dist="ПЯТЁРОЧКА; СПЛАТ ГЛОБАЛ", street=""),
+            make_row(25, "Дискаунтер_36W0", "Челябинская обл, Сосновский р-н, Кременкуль с, Северный пер, территория ТК Северный, 1", 0, dist="ПЯТЁРОЧКА", street=""),
+        ),
+    ]
+    for r_a, r_b in keep_pairs:
+        res_k = OutletsDeduplicator([OutletRecord(0, r_a, COL_INDICES), OutletRecord(1, r_b, COL_INDICES)]).run()
+        assert len(res_k) == 2 and res_k[0][0] == res_k[1][0]
+
+    # P1.3: Baris TD АДД contract numbers no longer conflict
+    ba_m = make_row_legal(30, "Эрдынеева Д.О.(дог№1/1-18, АДД №205/12-17)", "", "673005, Забайкальский край, Петровск-Забайкальский г, Ленина ул, дом 23, кв. 15", 1)
+    ba_d = make_row_legal(31, "Эрдынеева Д.О.(дог№1/19-24, АДД №57/19-19)", "ИП Эрдынеева Диана Олеговна", ",673005,Забайкальский край,,Петровск-Забайкальский г,,Ленина ул,23,,15", 0)
+    res_ba = OutletsDeduplicator([OutletRecord(0, ba_m, COL_INDICES), OutletRecord(1, ba_d, COL_INDICES)]).run()
+    assert len(res_ba) == 2 and res_ba[0][0] == res_ba[1][0]
+
+    # P1.4: 'улМира', 'улС оветская', 'Макаренко18/1', '(бывш. Ленина)'
+    p14_pairs = [
+        (
+            make_row_legal(40, "Красритейл", "", "Новосибирск улМира 61", 1, street=""),
+            make_row_legal(41, "Красритейл ООО", 'ООО "КРАСРИТЕЙЛ"', "630024, Новосибирская обл., г.Новосибирск, ул.Мира 61", 0, street=""),
+        ),
+        (
+            make_row_legal(42, "Кропотов Дмитрий Васильевич ИП", "ИП Кропотов Дмитрий Васильевич", "Куженерский р-н, пгт Куженер,улС оветская, Дом 25", 0, street=""),
+            make_row_legal(43, "Кропотов Дмитрий Васильевич ИП", "ИП Кропотов Дмитрий Васильевич", "425550, Марий Эл Респ, р-н Куженерский, пгт Куженер, ул Советская, д. 25", 0, street=""),
+        ),
+        (
+            make_row_legal(44, "Яхонт ООО (Макаренко)", "", "354000, Краснодарский край, Сочи г, Макаренко ул, дом № 18", 1, street=""),
+            make_row_legal(45, "ЯХОНТ ООО", 'ООО "ЯХОНТ"', "Краснодарский край, г Сочи, р-н Центральный, ул Макаренко18/1", 0, street=""),
+        ),
+        (
+            make_row_legal(46, "38515.маг. Универсал Калиниченко Эдуард Эдуардович", "", "285700, Донецкая Народная Республика, м.о. Волновахский, г. Волноваха, ул. Центральная (бывш.Ленина), д. 94", 1, street=""),
+            make_row_legal(47, "Калиниченко Эдуард Эдуардович", "ИП Калиниченко Эдуард Эдуардович", "285700, Донецкая Народная респ., р-н Волновахский, г. Волноваха, ул. Ленина, д. 94", 0, street=""),
+        ),
+    ]
+    for r_a, r_b in p14_pairs:
+        res_14 = OutletsDeduplicator([OutletRecord(0, r_a, COL_INDICES), OutletRecord(1, r_b, COL_INDICES)]).run()
+        assert len(res_14) == 2 and res_14[0][0] == res_14[1][0], f"Failed P1.4 pair: {r_a[1]} vs {r_b[1]}"
+
+    # Negative '(бывш. Ленина)' vs unrelated 'ул. Кирова'
+    bv_m = make_row_legal(48, "Калиниченко Эдуард Эдуардович", "", "285700, ДНР, г. Волноваха, ул. Центральная (бывш.Ленина), д. 94", 1, street="")
+    bv_d = make_row_legal(49, "Калиниченко Эдуард Эдуардович", "ИП Калиниченко Эдуард Эдуардович", "285700, ДНР, г. Волноваха, ул. Кирова, д. 94", 0, street="")
+    res_bv_neg = OutletsDeduplicator([OutletRecord(0, bv_m, COL_INDICES), OutletRecord(1, bv_d, COL_INDICES)]).run()
+    assert len(res_bv_neg) == 1 and res_bv_neg[0][1] == STATUS_UNIQUE
+
+    # P1.5: 'пав', '23/1-2,', ',,,,Якутск,,Курашова,29,2,', 'Школьный 3, 1', and corner addresses
+    p15_pairs = [
+        (
+            make_row_legal(50, "ИП Колесникова Елена Владимировна", "", "г.Владивосток, ул.Героев Хасана 4 пав 3", 1, street=""),
+            make_row_legal(51, "ИП Колесникова Елена Владимировна", "ИП Колесникова Елена Владимировна", "г. Владивосток, Героев Хасана, д. 4", 0, street=""),
+        ),
+        (
+            make_row_legal(52, "Сецко Сергей Егорович", "", "663181, Россия, Красноярский край, Енисейск г, Промышленная ул, 23/1-2,", 1, street=""),
+            make_row_legal(53, "ИП Сецко Сергей Егорович", "ИП Сецко Сергей Егорович", "(Продукты) 663181, Красноярский край, Енисейск г, Промышленная ул, дом № 23/1-2", 0, street=""),
+        ),
+        (
+            make_row_legal(54, "ИП Шаталова Юлия Олеговна", "", ",,,,Якутск,,Курашова,29,2,", 1, street=""),
+            make_row_legal(55, "Шаталова Юлия Олеговна", "ИП Шаталова Юлия Олеговна", "677000, Саха /Якутия/ Респ, Якутск г, Курашова ул, дом № 29/2 маг. Домашний", 0, street=""),
+        ),
+        (
+            make_row_legal(56, "м-н Солнечный парус", "", "Тымовский р-н, с. Красная-Тымь, пер. Школьный 3, 1", 1, street=""),
+            make_row_legal(57, "м-н Солнечный парус", "ИП Азимов Усмон Одилович", "694406, Сахалинская обл, Тымовский р-н, Красная Тымь с, Школьный пер, д. 3", 0, street=""),
+        ),
+        # Corner Type A: matches side 1 (Свободы 226) AND side 2 (Строителей 12)
+        (
+            make_row_legal(58, "ИП Попов Д. С./003 Св-Строителей", "", "443051, г Самара, ул Свободы, д 226", 1, street=""),
+            make_row_legal(59, "ИП Попов Д. С./003 Св-Строителей", "ИП Попов Дмитрий Сергеевич", "Самарская обл., г.Самара, ул.Свободы, 226/Строителей, 12", 0, street=""),
+        ),
+        (
+            make_row_legal(60, 'ООО "Горторг плюс 1"/ул. Октябрьская, д. 21/ул. Рожкова, д. 25 магазин', "", "г. Бузулук, ул. Октябрьская, д. 21/ул. Рожкова, д. 25", 1, street=""),
+            make_row_legal(61, 'ООО "Горторг плюс 1"/ул. Октябрьская, д. 21/ул. Рожкова, д. 25 маг 39', 'ООО "Горторг плюс 1"', "461040, г. Бузулук, ул. Рожкова, стр. №25", 0, street=""),
+        ),
+        # Corner Type B: Комсомольская/Пушкина 106 Б/1 А <-> Комсомольская 106Б
+        (
+            make_row_legal(62, "Автайкина О.А. ИП Бузулук", "", "461040, Оренбургская обл, г Бузулук, ул Комсомольская, стр 106Б", 1, street=""),
+            make_row_legal(63, "Автайкина О.А. ИП Бузулук", "ИП Автайкина О.А.", "г. Бузулук, ул. Комсомольская/ул. Пушкина 106 Б/1 А", 0, street=""),
+        ),
+    ]
+    for r_a, r_b in p15_pairs:
+        res_15 = OutletsDeduplicator([OutletRecord(0, r_a, COL_INDICES), OutletRecord(1, r_b, COL_INDICES)]).run()
+        assert len(res_15) == 2 and res_15[0][0] == res_15[1][0], f"Failed P1.5 pair: {r_a[1]} vs {r_b[1]}"
+
+    # Negative corner cross-pairing: 'Свободы, 226/Строителей, 12' must NEVER match 'Свободы, 12'!
+    cn_m = make_row_legal(64, "ИП Попов Д. С.", "", "443051, г Самара, ул Свободы, д 12", 1, street="")
+    cn_d = make_row_legal(65, "ИП Попов Д. С.", "", "Самарская обл., г.Самара, ул.Свободы, 226/Строителей, 12", 0, street="")
+    res_cn_neg = OutletsDeduplicator([OutletRecord(0, cn_m, COL_INDICES), OutletRecord(1, cn_d, COL_INDICES)]).run()
+    assert len(res_cn_neg) == 1 and res_cn_neg[0][1] == STATUS_UNIQUE
+
+    # P1.6: Compound brand spacing & Step 2b initials surname guard
+    cb_pairs = [
+        (
+            make_row_legal(70, "Фуд Экспорт ООО", "", "Новый п Молодежная ул 19А м-н \"Продукты\"", 1, street=""),
+            make_row_legal(71, 'ФудЭкспорт ООО (п. Новый, ул. Молодежная, д. 19А, м-н "Домашний")', 'ООО "ФУД ЭКСПОРТ"', "684016, Камчатский край, р-н Елизовский, п Новый, ул Молодежная, влд. 19а", 0, street=""),
+        ),
+        (
+            make_row_legal(72, "ООО Сбер Корзина", "", "297240, Респ Крым, Советский р-н, с Пруды, ул Керченская, д 15А", 1, street=""),
+            make_row_legal(73, "СБЕРКОРЗИНА ООО р-н Советский, с Пруды, ул Керченская, д. 15А", 'ООО "СБЕРКОРЗИНА"', "Республика Крым, р-н Советский, с Пруды, ул Керченская, д. 15А", 0, street=""),
+        ),
+    ]
+    for r_a, r_b in cb_pairs:
+        res_cb = OutletsDeduplicator([OutletRecord(0, r_a, COL_INDICES), OutletRecord(1, r_b, COL_INDICES)]).run()
+        assert len(res_cb) == 2 and res_cb[0][0] == res_cb[1][0], f"Failed P1.6 compound brand: {r_a[1]} vs {r_b[1]}"
+
+    # Step 2b initials guard: 'Багирова Х.С.К., ИП' must NOT pull in 'ИП Садыгов Сахиль Сеймур Оглы' via an address-only bridge
+    m_bag = make_row_legal(80, "Багирова Х.С.К., ИП, Владивосток, ул. Набережная 5в", "", "Приморский край, Владивосток г, Набережная ул, дом № 5 В", 1, street="")
+    d_bridge = make_row_legal(81, "г. Владивосток, Набережная, д. 5В", "ИП Садыгов Сахиль Сеймур Оглы", "г. Владивосток, Набережная, д. 5В", 0, dist="Дист А", street="")
+    d_sad = make_row_legal(82, "ИП Садыгов Сахиль Сеймур Оглы", "ИП Садыгов Сахиль Сеймур Оглы", "г. Владивосток, Набережная, д. 5В", 0, dist="Дист Б", street="")
+    res_bag = OutletsDeduplicator([OutletRecord(i, r, COL_INDICES) for i, r in enumerate([m_bag, d_bridge, d_sad])]).run()
+    by_bag = {r[2][0]: r for r in res_bag}
+    assert ("80" not in by_bag) or (by_bag["82"][0] != by_bag["80"][0])
+
+
+
 
 
 

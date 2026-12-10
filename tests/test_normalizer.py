@@ -488,6 +488,70 @@ def test_all_outlets_p0_p1_p2_normalizer_fixes():
     assert extract_street_type('Академика Семихатова б-р 6') == 'бр'
 
 
+def test_v5_dadata_audit_normalizer_fixes():
+    from normalizer import extract_alt_street_tokens, extract_corner_addresses
+
+    # P0.1: Glued alpha-start Pyaterochka codes
+    assert extract_store_code('ПятёрочкаD326', 'ПЯТЁРОЧКА', allow_alpha_code=True) == 'D326'
+    assert extract_store_code('ПятёрочкаO483', 'ПЯТЁРОЧКА', allow_alpha_code=True) == 'O483'
+    assert extract_store_code('ПятёрочкаX980', 'ПЯТЁРОЧКА', allow_alpha_code=True) == 'X980'
+    assert extract_store_code('ПятёрочкаHAOK', 'ПЯТЁРОЧКА', allow_alpha_code=True) == 'HAOK'
+    assert extract_store_code('ПятёрочкаДеревня', 'ПЯТЁРОЧКА', allow_alpha_code=True) == ''
+
+    # P1.3: Contract/ADD/TDB/DS numbers stripped from store_code
+    assert extract_store_code('Эрдынеева Д.О.(дог№1/19-24, АДД №57/19-19)', strict_regular=True) == ''
+    assert extract_store_code('Либерти ТД ООО Покупатель (ТДБ №235/4-24, АДД №3/3-21)', strict_regular=True) == ''
+    assert extract_store_code('ООО Тест (ДС №12/1-25)', strict_regular=True) == ''
+
+    # P1.4: Glued street prefixes ('улМира', 'улС оветская'), glued house ('Макаренко18/1'), and '(бывш. ...)'
+    assert extract_address_details('Новосибирск улМира 61') == ('61', '61', 'новосибирск', ['мира'])
+    assert extract_address_details('Черногорск улСоветская 36') == ('36', '36', '', ['черногорск', 'советская']) or extract_address_details('Черногорск улСоветская 36')[3] == ['советская']
+    assert extract_address_details('Куженерский р-н, пгт Куженер,улС оветская, Дом 25') == ('25', '25', 'куженер', ['советская'])
+    assert extract_address_details('Краснодарский край, г Сочи, р-н Центральный, ул Макаренко18/1') == ('18', '18/1', 'сочи', ['макаренко'])
+    assert extract_alt_street_tokens('285700, ДНР, г. Волноваха, ул. Центральная (бывш.Ленина), д. 94') == ['ленина']
+    assert extract_alt_street_tokens('Обл р-н. Волновахский г. Волноваха ул. Украинская (бывш.Советская) 36') == ['советская']
+    assert extract_alt_street_tokens('г. Москва, ул. Ленина, д. 10') == []
+
+    # P1.5: 'пав' unit cutoff, '23/1-2,' slash-dash, leading-comma CSV ',29,2,', non-CSV '<house>, <korp>', corner addresses
+    assert extract_house_components('г.Владивосток, ул.Героев Хасана 4 пав 3') == ('4', '4')
+    assert extract_house_components('Приморский край, Владивосток г, Луговая ул, пав. 94') == ('б/н', 'б/н')
+    assert extract_house_components('Баранов А.А., г. Черняховск, ул. Садовая, 4 (р-к, пав.№5)') == ('4', '4')
+    assert extract_house_components('663181, Россия, Красноярский край, Енисейск г, Промышленная ул, 23/1-2,') == ('23', '23/1')
+    assert extract_house_components('!!ИНДЕКС!!, КБР, г. Нальчик, Солнечная, 8/2-3 пом 2') == ('8', '8/2')
+    assert extract_house_components(',,,,Якутск,,Курашова,29,2,') == ('29', '29к2')
+    assert extract_house_components('Тымовский р-н, с. Красная-Тымь, пер. Школьный 3, 1') == ('3', '3к1')
+    assert extract_house_components('Самарская область, с. Верхние Белозёрки, ул. Мира, 25, 1, м-н "Кураж"') == ('25', '25к1')
+    assert extract_house_components('Тюменская обл. г.Тюмень, Профсоюзная ул 7,1') == ('7', '7к1')
+    # Ensure 'м-н Зеленый' microdistrict is NOT broken by shop tail split
+    assert extract_house_components('ДНР 83059, г. Макеевка, м-н Зеленый, 64 Г') == ('64', '64г')
+    # Ensure glued shop/box names after a real house ('м-н Реал1', 'бокс114') do NOT override the house number
+    assert extract_house_components('423250, Республика Татарстан, г. Лениногорск, Ленинградская улица, 35, м-н Реал1') == ('35', '35')
+    assert extract_house_components('г.Самара р.Ракита ул.Товарная 37 бокс114') == ('37', '37')
+    assert extract_house_components('Донецкая Народная респ., г. Торез, кв-л Г, район дома4,маг. "Лотос"') == ('4', '4')
+    # Corner addresses Type A & Type B
+    assert extract_corner_addresses('Самарская обл., г.Самара, ул.Свободы, 226/Строителей, 12') == [
+        (['свободы'], '226', '226'),
+        (['строителей'], '12', '12'),
+    ]
+    assert extract_address_details('Самарская обл., г.Самара, ул.Свободы, 226/Строителей, 12') == ('226', '226', 'самара', ['свободы'])
+    assert extract_corner_addresses('г. Бузулук, ул. Октябрьская, д. 21/ул. Рожкова, д. 25') == [
+        (['октябрьская'], '21', '21'),
+        (['рожкова'], '25', '25'),
+    ]
+    assert extract_corner_addresses('г. Бузулук, ул. Комсомольская/ул. Пушкина 106 Б/1 А') == [
+        (['комсомольская'], '106', '106б'),
+        (['пушкина'], '1', '1а'),
+    ]
+    assert extract_address_details('г. Бузулук, ул. Комсомольская/ул. Пушкина 106 Б/1 А') == ('106', '106б', 'бузулук', ['комсомольская'])
+    assert extract_corner_addresses('г.Тула, ул.Епифанская/ул.Кирова, д.128/8') == [
+        (['епифанская'], '128', '128'),
+        (['кирова'], '8', '8'),
+    ]
+    # Ordinary slash house is NOT a corner address
+    assert extract_corner_addresses('г. Москва, ул. Ленина, д. 23/1') == []
+
+
+
 
 
 
